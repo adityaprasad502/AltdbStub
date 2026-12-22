@@ -1,4 +1,4 @@
-# WebUI Launcher (`AltdbStub`)
+# KsuWebUIPin
 
 A lightweight (~29 KB), zero-dependency Android launcher for **KernelSU / SukiSU / APatch** module WebUIs with customizable home-screen shortcuts.
 
@@ -28,7 +28,7 @@ A lightweight (~29 KB), zero-dependency Android launcher for **KernelSU / SukiSU
 
 ## Setup
 
-1. Download `altdbstub.apk` from [Releases](../../releases) and install it.
+1. Download `ksuwebuipin.apk` from [Releases](../../releases) and install it.
 2. Grant root access to **`WebUI` (`app.pu94x.altdb`)** in your root manager.
 3. *(Optional)* Add `app.pu94x.altdb` to your HMA-OSS blacklist template.
 4. Open **WebUI**, tap a module to launch it, or tap **Pin** to customize and add a home-screen shortcut.
@@ -41,7 +41,11 @@ Requires Android SDK `build-tools/36.1.0`, `platforms/android-34`, and JDK 17+:
 ./build.sh
 ```
 
-Outputs signed `altdbstub.apk` in the repo root.
+Outputs signed `ksuwebuipin.apk` in the repo root.
+
+## Author
+
+- [a.devh.in](https://a.devh.in)
 
 ## License
 

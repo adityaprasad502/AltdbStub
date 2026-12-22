@@ -33,9 +33,9 @@ PY
 if [ ! -f keystore.jks ]; then
   keytool -genkeypair -keystore keystore.jks -alias stub \
     -keyalg RSA -keysize 2048 -validity 10000 \
-    -storepass altdbstub -keypass altdbstub -dname "CN=AltdbStub,O=Pu94X" >/dev/null 2>&1
+    -storepass altdbstub -keypass altdbstub -dname "CN=KsuWebUIPin,O=Pu94X" >/dev/null 2>&1
 fi
 "$BT/apksigner" sign --ks keystore.jks --ks-pass pass:altdbstub --key-pass pass:altdbstub \
-  --out altdbstub.apk "$OUT/aligned.apk"
-sha256sum altdbstub.apk
-echo "BUILD OK: $(pwd)/altdbstub.apk"
+  --out ksuwebuipin.apk "$OUT/aligned.apk"
+sha256sum ksuwebuipin.apk
+echo "BUILD OK: $(pwd)/ksuwebuipin.apk"
