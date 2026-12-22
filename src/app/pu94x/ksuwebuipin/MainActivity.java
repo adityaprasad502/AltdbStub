@@ -18,8 +18,13 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.InputFilter;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.StyleSpan;
+import android.text.style.TypefaceSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -35,11 +40,18 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import org.json.JSONObject;
 
 /** Lists KernelSU modules with a WebUI and lets the user launch or pin custom shortcuts. */
 public final class MainActivity extends Activity {
@@ -47,6 +59,9 @@ public final class MainActivity extends Activity {
     private static final int REQ_PICK_IMAGE = 1001;
     private static final String SITE_URL = "https://a.devh.in";
     private static final String REPO_URL = "https://github.com/adityaprasad502/KsuWebUIPin";
+    private static final String RELEASES_API_URL =
+            "https://api.github.com/repos/adityaprasad502/KsuWebUIPin/releases/latest";
+    private static final String RELEASES_PAGE_URL = REPO_URL + "/releases/latest";
     private static final int[] PALETTE = {
             0xFF10B981, 0xFF3B82F6, 0xFFF59E0B, 0xFFEC4899,
             0xFF8B5CF6, 0xFF06B6D4, 0xFFEF4444, 0xFF84CC16
@@ -163,6 +178,7 @@ public final class MainActivity extends Activity {
         }
         root.requestApplyInsets();
         loadModules();
+        checkForUpdates(false);
     }
 
     @Override
@@ -276,53 +292,26 @@ public final class MainActivity extends Activity {
                 new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         colLp.rightMargin = dp(12);
 
-        LinearLayout titleRow = new LinearLayout(this) {
-            @Override
-            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-                int maxW = MeasureSpec.getSize(widthMeasureSpec);
-                if (maxW > 0 && getChildCount() == 2) {
-                    View pill = getChildAt(1);
-                    measureChildWithMargins(pill, widthMeasureSpec, 0, heightMeasureSpec, 0);
-                    int pillW = pill.getMeasuredWidth()
-                            + ((MarginLayoutParams) pill.getLayoutParams()).leftMargin;
-                    ((TextView) getChildAt(0)).setMaxWidth(Math.max(dp(60), maxW - pillW));
-                }
-                super.onMeasure(widthMeasureSpec, heightMeasureSpec);
-            }
-        };
-        titleRow.setOrientation(LinearLayout.HORIZONTAL);
-        titleRow.setGravity(Gravity.CENTER_VERTICAL);
-
         TextView title = new TextView(this);
         title.setText(m.name);
         title.setTextColor(t.onSurface);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        title.setMaxLines(1);
+        title.setMaxLines(2);
+        title.setLineSpacing(dp(1), 1.05f);
         title.setEllipsize(TextUtils.TruncateAt.END);
-        titleRow.addView(title);
+        textCol.addView(title);
 
-        if (!m.version.isEmpty()) {
-            TextView verPill = new TextView(this);
-            verPill.setText(m.version);
-            verPill.setTextColor(t.onSecondaryContainer);
-            verPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-            verPill.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-            verPill.setPadding(dp(8), dp(2), dp(8), dp(2));
-            verPill.setMaxLines(1);
-            verPill.setEllipsize(TextUtils.TruncateAt.END);
-            GradientDrawable pillBg = new GradientDrawable();
-            pillBg.setColor(t.secondaryContainer);
-            pillBg.setCornerRadius(dp(100));
-            verPill.setBackground(pillBg);
-            LinearLayout.LayoutParams verLp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            verLp.leftMargin = dp(8);
-            titleRow.addView(verPill, verLp);
+        String descText;
+        if (!m.version.isEmpty() && !m.description.isEmpty()) {
+            descText = m.version + " | " + m.description;
+        } else if (!m.version.isEmpty()) {
+            descText = m.version;
+        } else if (!m.description.isEmpty()) {
+            descText = m.description;
+        } else {
+            descText = m.id;
         }
-        textCol.addView(titleRow);
-
-        String descText = m.description.isEmpty() ? m.id : m.description;
         TextView sub = new TextView(this);
         sub.setText(descText);
         sub.setTextColor(t.onSurfaceVariant);
@@ -450,9 +439,10 @@ public final class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         infoLp.topMargin = dp(16);
 
-        addInfoRow(infoCard, "Root", rootGranted ? "Granted (su active)" : "Not granted", true);
-        addInfoRow(infoCard, "JS Bridge", "exec · spawn · toast · fullScreen", true);
-        addInfoRow(infoCard, "License", "MIT Open Source", false);
+        addInfoRow(infoCard, "Root", rootGranted ? "Granted (su active)" : "Not granted", true, null);
+        addInfoRow(infoCard, "JS Bridge", "exec · spawn · toast · fullScreen", true, null);
+        addInfoRow(infoCard, "Updates", "Check GitHub ›", true, () -> checkForUpdates(true));
+        addInfoRow(infoCard, "License", "MIT Open Source", false, null);
         box.addView(infoCard, infoLp);
 
         // Safety note
@@ -509,7 +499,211 @@ public final class MainActivity extends Activity {
         dlg.show();
     }
 
-    private void addInfoRow(LinearLayout parent, String label, String value, boolean divider) {
+    private void checkForUpdates(boolean manual) {
+        if (manual) {
+            Toast.makeText(this, "Checking for updates…", Toast.LENGTH_SHORT).show();
+        }
+        executor.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(RELEASES_API_URL).openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(5000);
+                conn.setRequestProperty("Accept", "application/vnd.github+json");
+                conn.setRequestProperty("User-Agent", "KsuWebUIPin/" + appVersion());
+                if (conn.getResponseCode() != 200) {
+                    if (manual) {
+                        runOnUiThread(() -> Toast.makeText(
+                                this, "Update check failed", Toast.LENGTH_SHORT).show());
+                    }
+                    return;
+                }
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                try (InputStream in = conn.getInputStream()) {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                    }
+                }
+                JSONObject json = new JSONObject(out.toString(StandardCharsets.UTF_8));
+                String tag = json.optString("tag_name", "").trim();
+                String htmlUrl = json.optString("html_url", RELEASES_PAGE_URL).trim();
+                String body = json.optString("body", "").trim();
+                if (htmlUrl.isEmpty()) htmlUrl = RELEASES_PAGE_URL;
+                final String finalUrl = htmlUrl;
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (!tag.isEmpty() && isNewerVersion(tag, appVersion())) {
+                        showUpdateDialog(tag, finalUrl, body);
+                    } else if (manual) {
+                        Toast.makeText(this, "You're on the latest version (v" + appVersion() + ")",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                });
+            } catch (Exception ignored) {
+                if (manual) {
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            Toast.makeText(this, "Update check failed", Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                }
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private static boolean isNewerVersion(String remoteTag, String localVer) {
+        String r = remoteTag.startsWith("v") || remoteTag.startsWith("V")
+                ? remoteTag.substring(1) : remoteTag;
+        String l = localVer.startsWith("v") || localVer.startsWith("V")
+                ? localVer.substring(1) : localVer;
+        String[] rp = r.split("[^0-9]+");
+        String[] lp = l.split("[^0-9]+");
+        int len = Math.max(rp.length, lp.length);
+        for (int i = 0; i < len; i++) {
+            int rv = (i < rp.length && !rp[i].isEmpty()) ? Integer.parseInt(rp[i]) : 0;
+            int lv = (i < lp.length && !lp[i].isEmpty()) ? Integer.parseInt(lp[i]) : 0;
+            if (rv != lv) return rv > lv;
+        }
+        return false;
+    }
+
+    private void showUpdateDialog(String tag, String releaseUrl, String notes) {
+        if (isFinishing() || isDestroyed()) return;
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(22), dp(22), dp(22), dp(18));
+
+        TextView heading = new TextView(this);
+        heading.setText("Update Available");
+        heading.setTextColor(t.onSurface);
+        heading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        box.addView(heading);
+
+        TextView sub = new TextView(this);
+        sub.setText("v" + appVersion() + "  →  " + tag);
+        sub.setTextColor(t.onPrimaryContainer);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        sub.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        sub.setPadding(dp(10), dp(4), dp(10), dp(4));
+        GradientDrawable subBg = new GradientDrawable();
+        subBg.setColor(t.primaryContainer);
+        subBg.setCornerRadius(dp(99));
+        sub.setBackground(subBg);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(8);
+        subLp.bottomMargin = dp(12);
+        box.addView(sub, subLp);
+
+        if (!notes.isEmpty()) {
+            TextView bodyView = new TextView(this);
+            bodyView.setText(formatReleaseNotes(notes));
+            bodyView.setTextColor(t.onSurfaceVariant);
+            bodyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            bodyView.setLineSpacing(dp(3), 1.15f);
+            bodyView.setMaxLines(14);
+            bodyView.setEllipsize(TextUtils.TruncateAt.END);
+            bodyView.setPadding(dp(14), dp(12), dp(14), dp(12));
+            GradientDrawable nBg = new GradientDrawable();
+            nBg.setColor(t.surface);
+            nBg.setCornerRadius(dp(16));
+            bodyView.setBackground(nBg);
+            box.addView(bodyView);
+        }
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        actLp.topMargin = dp(16);
+
+        int dlgTheme = t.isDark
+                ? android.R.style.Theme_DeviceDefault_Dialog_Alert
+                : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
+        AlertDialog dlg = new AlertDialog.Builder(this, dlgTheme)
+                .setView(box)
+                .create();
+
+        TextView laterBtn = pillButton("Later", t.secondaryContainer, t.onSecondaryContainer);
+        laterBtn.setOnClickListener(v -> dlg.dismiss());
+        actions.addView(laterBtn);
+
+        TextView goBtn = pillButton("GitHub Releases", t.primary, t.onPrimary);
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        glp.leftMargin = dp(8);
+        goBtn.setOnClickListener(v -> {
+            dlg.dismiss();
+            openUrl(releaseUrl);
+        });
+        actions.addView(goBtn, glp);
+        box.addView(actions, actLp);
+
+        styleDialog(dlg);
+        dlg.show();
+    }
+
+    private CharSequence formatReleaseNotes(String md) {
+        SpannableStringBuilder out = new SpannableStringBuilder();
+        String[] lines = md.replace("\r\n", "\n").split("\n");
+        Pattern inline = Pattern.compile("(\\*\\*([^*]+)\\*\\*|`([^`]+)`|\\[([^\\]]+)]\\([^)]+\\))");
+        for (String raw : lines) {
+            String line = raw.trim();
+            if (line.isEmpty()) continue;
+            if (out.length() > 0) out.append('\n');
+
+            boolean isHeading = line.startsWith("#");
+            if (isHeading) {
+                line = line.replaceFirst("^#+\\s*", "");
+            } else if (line.startsWith("- ") || line.startsWith("* ")) {
+                line = "• " + line.substring(2).trim();
+            }
+
+            int lineStart = out.length();
+            Matcher m = inline.matcher(line);
+            int last = 0;
+            while (m.find()) {
+                if (m.start() > last) {
+                    out.append(line.substring(last, m.start()));
+                }
+                int spanStart = out.length();
+                if (m.group(2) != null) {
+                    out.append(m.group(2));
+                    out.setSpan(new StyleSpan(Typeface.BOLD), spanStart, out.length(),
+                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    out.setSpan(new ForegroundColorSpan(t.onSurface), spanStart, out.length(),
+                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                } else if (m.group(3) != null) {
+                    out.append(m.group(3));
+                    out.setSpan(new TypefaceSpan("monospace"), spanStart, out.length(),
+                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                } else if (m.group(4) != null) {
+                    out.append(m.group(4));
+                }
+                last = m.end();
+            }
+            if (last < line.length()) {
+                out.append(line.substring(last));
+            }
+            if (isHeading) {
+                out.setSpan(new StyleSpan(Typeface.BOLD), lineStart, out.length(),
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                out.setSpan(new ForegroundColorSpan(t.onSurface), lineStart, out.length(),
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        }
+        return out;
+    }
+
+    private void addInfoRow(LinearLayout parent, String label, String value, boolean divider, Runnable onClick) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -523,10 +717,13 @@ public final class MainActivity extends Activity {
 
         TextView v = new TextView(this);
         v.setText(value);
-        v.setTextColor(t.onSurface);
+        v.setTextColor(onClick != null ? t.primary : t.onSurface);
         v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         v.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         row.addView(v);
+        if (onClick != null) {
+            row.setOnClickListener(view -> onClick.run());
+        }
         parent.addView(row);
 
         if (divider) {
@@ -744,7 +941,7 @@ public final class MainActivity extends Activity {
     private void styleDialog(AlertDialog dlg) {
         if (dlg.getWindow() != null) {
             GradientDrawable dlgBg = new GradientDrawable();
-            dlgBg.setColor(t.surfaceContainerHigh);
+            dlgBg.setColor(t.surfaceContainer);
             dlgBg.setCornerRadius(dp(28));
             dlg.getWindow().setBackgroundDrawable(dlgBg);
         }

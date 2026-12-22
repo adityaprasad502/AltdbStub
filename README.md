@@ -1,6 +1,6 @@
 # KsuWebUIPin
 
-A lightweight (~29 KB), zero-dependency Android launcher for **KernelSU / SukiSU / APatch** module WebUIs with customizable home-screen shortcuts.
+A lightweight, zero-dependency Android launcher for **KernelSU / SukiSU / APatch** module WebUIs with customizable home-screen shortcuts.
 
 > [!WARNING]
 > **Root Access & Security Notice**
@@ -13,7 +13,8 @@ A lightweight (~29 KB), zero-dependency Android launcher for **KernelSU / SukiSU
 
 ## Features
 
-- **Minimal footprint:** Pure Android SDK build (~29 KB APK, no AndroidX/Compose bloat).
+- **Minimal footprint:** Pure Android SDK build with zero AndroidX/Compose bloat.
+- **In-app update check:** Checks GitHub Releases and redirects to the latest release when available.
 - **Automatic module discovery:** Scans `/data/adb/modules/*/webroot` for enabled modules and reads `module.prop`.
 - **Customizable home-screen shortcuts:** Pins adaptive shortcuts via `ShortcutManager.requestPinShortcut` with:
   - Module's own raster icon (`webuiIcon` / `icon` / `webroot/icon.png`), or
