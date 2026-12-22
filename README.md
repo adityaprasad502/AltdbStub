@@ -1,53 +1,54 @@
 # KsuWebUIPin
 
-A lightweight, zero-dependency Android launcher for **KernelSU / SukiSU / APatch** module WebUIs with customizable home-screen shortcuts.
+Put your root modules' settings pages on your home screen.
+
+Many KernelSU modules come with a WebUI, a small settings page. Normally you open your root manager, find the module and tap into it. KsuWebUIPin lists those modules and lets you add any of them to your home screen, so its page is one tap away.
+
+Works with KernelSU, SukiSU and APatch modules. Needs Android 11 or newer and root.
 
 > [!WARNING]
-> **Root Access & Security Notice**
-> - This app runs commands as **`root` (`su`)** on behalf of installed module WebUIs. Only open WebUIs from modules you trust.
-> - Banking, UPI, and Play Integrity apps may detect root-granted apps if they are visible in your package list—add `app.pu94x.ksuwebuipin` to your app-hiding list (e.g., HMA-OSS) if needed.
+> Module WebUIs run commands as **root**. Only open ones from modules you trust. The app comes with no warranty: a bad change can cause bootloops or data loss, and that risk is yours.
 
-> [!CAUTION]
-> **Disclaimer (Use at Your Own Risk)**
-> This software is provided **"AS IS"**, without warranty of any kind. You are solely responsible for any changes made by module WebUIs, configuration edits, bootloops, data loss, or app detections resulting from using this app. The author is **not responsible** for any damage to your device or accounts.
-
-## Features
-
-- **Minimal footprint:** Pure Android SDK build with zero AndroidX/Compose bloat.
-- **In-app update check:** Checks GitHub Releases and redirects to the latest release when available.
-- **Automatic module discovery:** Scans `/data/adb/modules/*/webroot` for enabled modules and reads `module.prop`.
-- **Customizable home-screen shortcuts:** Pins adaptive shortcuts via `ShortcutManager.requestPinShortcut` with:
-  - Module's own raster icon (`webuiIcon` / `icon` / `webroot/icon.png`), or
-  - Custom shortcut label, 2–3 character monogram text, accent color, or gallery image with drag and pinch cropping.
-- **Standard KernelSU WebUI JS bridge:** Implements `window.ksu` (`exec`, `spawn`, `toast`, `fullScreen`, `moduleInfo`).
-- **Proper inset handling:** Wraps `WebView` in a `FrameLayout` so content never hides behind status or navigation bars.
-
-## Requirements
-
-- Android 11+ (API 30+)
-- Root access (`su` via KernelSU / SukiSU / Magisk / APatch)
-
-## Setup
+## Install
 
 1. Download `ksuwebuipin.apk` from [Releases](../../releases) and install it.
-2. Grant root access to **`KsuWebUIPin` (`app.pu94x.ksuwebuipin`)** in your root manager.
-3. *(Optional)* Add `app.pu94x.ksuwebuipin` to your HMA-OSS blacklist template.
-4. Open **KsuWebUIPin**, follow the first-launch setup, tap a module to expand it, then choose **Open** or **Add shortcut**.
+2. Give **KsuWebUIPin** root access in your root manager.
+3. Open the app and follow the short setup.
 
-## Build from Source
+Banking and UPI apps may notice root apps on your phone. If yours do, add `app.pu94x.ksuwebuipin` to your hide list (HMA-OSS, for example).
 
-Requires Android SDK `build-tools/36.1.0`, `platforms/android-34`, and JDK 17+:
+## Use
+
+Tap a module to expand it, then pick one:
+
+- **Open** shows its WebUI.
+- **Add shortcut** puts it on your home screen.
+
+You choose the shortcut's name and icon. The icon can be the module's own, an image from your phone (drag and pinch to crop), or a few letters on a color. Modules already on your home screen show **Added**, and tapping that lets you change the shortcut.
+
+## Good to know
+
+- Only enabled modules with a WebUI are listed.
+- A shortcut to a disabled module shows a notice and doesn't load its page.
+- Other apps can't open module WebUIs through KsuWebUIPin.
+- The app checks GitHub for new releases.
+
+## For module developers
+
+WebUIs get the `ksu` JavaScript object with `exec`, `spawn`, `toast`, `fullScreen` and `moduleInfo`.
+
+The list icon comes from `webuiIcon` or `icon` in `module.prop`, then `webroot/icon.png`, then `icon.png`. Use PNG, JPG or WebP.
+
+## Build
+
+You need the Android SDK (`build-tools/36.1.0`, `platforms/android-34`), JDK 17 or newer and Python 3. There is no Gradle and no third-party library.
 
 ```sh
 ./build.sh
 ```
 
-Outputs signed `ksuwebuipin.apk` in the repo root.
+The signed `ksuwebuipin.apk` appears in the repo root.
 
-## Author
+## Author and license
 
-- [a.devh.in](https://a.devh.in)
-
-## License
-
-[MIT](LICENSE)
+Made by [a.devh.in](https://a.devh.in). Released under the [MIT license](LICENSE).
