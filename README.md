@@ -18,7 +18,7 @@ A lightweight, zero-dependency Android launcher for **KernelSU / SukiSU / APatch
 - **Automatic module discovery:** Scans `/data/adb/modules/*/webroot` for enabled modules and reads `module.prop`.
 - **Customizable home-screen shortcuts:** Pins adaptive shortcuts via `ShortcutManager.requestPinShortcut` with:
   - Module's own raster icon (`webuiIcon` / `icon` / `webroot/icon.png`), or
-  - Custom shortcut label, 2–3 character monogram text, accent color, or gallery image.
+  - Custom shortcut label, 2–3 character monogram text, accent color, or gallery image with drag and pinch cropping.
 - **Standard KernelSU WebUI JS bridge:** Implements `window.ksu` (`exec`, `spawn`, `toast`, `fullScreen`, `moduleInfo`).
 - **Proper inset handling:** Wraps `WebView` in a `FrameLayout` so content never hides behind status or navigation bars.
 
@@ -30,9 +30,9 @@ A lightweight, zero-dependency Android launcher for **KernelSU / SukiSU / APatch
 ## Setup
 
 1. Download `ksuwebuipin.apk` from [Releases](../../releases) and install it.
-2. Grant root access to **`WebUI` (`app.pu94x.ksuwebuipin`)** in your root manager.
+2. Grant root access to **`KsuWebUIPin` (`app.pu94x.ksuwebuipin`)** in your root manager.
 3. *(Optional)* Add `app.pu94x.ksuwebuipin` to your HMA-OSS blacklist template.
-4. Open **WebUI**, tap a module to launch it, or tap **Pin** to customize and add a home-screen shortcut.
+4. Open **KsuWebUIPin**, follow the first-launch setup, tap a module to expand it, then choose **Open** or **Add shortcut**.
 
 ## Build from Source
 
