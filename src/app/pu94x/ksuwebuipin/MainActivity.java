@@ -1,40 +1,23 @@
 package app.pu94x.ksuwebuipin;
 
-import android.annotation.SuppressLint;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.content.pm.PackageInfo;
 import android.content.pm.ShortcutInfo;
 import android.content.pm.ShortcutManager;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
-import android.graphics.Canvas;
-import android.graphics.Paint;
-import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.Icon;
+import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
-import android.text.Editable;
-import android.text.InputFilter;
-import android.text.SpannableStringBuilder;
-import android.text.Spanned;
 import android.text.TextUtils;
-import android.text.TextWatcher;
-import android.text.style.ForegroundColorSpan;
-import android.text.style.StyleSpan;
-import android.text.style.TypefaceSpan;
-import android.util.TypedValue;
 import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
-import android.view.animation.DecelerateInterpolator;
-import android.widget.Button;
-import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -47,32 +30,28 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.function.Consumer;
 import org.json.JSONObject;
 
 /** Lists KernelSU modules with a WebUI and lets the user launch or pin custom shortcuts. */
 public final class MainActivity extends Activity {
 
     private static final int REQ_PICK_IMAGE = 1001;
-    private static final String SITE_URL = "https://a.devh.in";
-    private static final String REPO_URL = "https://github.com/adityaprasad502/KsuWebUIPin";
     private static final String RELEASES_API_URL =
             "https://api.github.com/repos/adityaprasad502/KsuWebUIPin/releases/latest";
-    private static final String RELEASES_PAGE_URL = REPO_URL + "/releases/latest";
-    private static final int[] PALETTE = {
-            0xFF10B981, 0xFF3B82F6, 0xFFF59E0B, 0xFFEC4899,
-            0xFF8B5CF6, 0xFF06B6D4, 0xFFEF4444, 0xFF84CC16
-    };
+    private static final String RELEASES_PAGE_URL =
+            "https://github.com/adityaprasad502/KsuWebUIPin/releases/latest";
 
     private static final String MODULES_SCAN_CMD =
             "for d in /data/adb/modules/*; do "
             + "[ -d \"$d/webroot\" ] && [ ! -f \"$d/disable\" ] && [ ! -f \"$d/remove\" ] || continue; "
             + "id=${d##*/}; name=$id; ver=''; desc=''; icon=''; "
             + "if [ -f \"$d/module.prop\" ]; then "
-            + "while IFS='=' read -r k v; do "
+            + "while IFS='=' read -r k v || [ -n \"$k\" ]; do "
+            + "v=$(printf '%s' \"$v\" | tr -d '\\r' | tr '\\t' ' '); "
             + "case \"$k\" in "
             + "name) name=\"$v\" ;; "
             + "version) ver=\"$v\" ;; "
@@ -87,13 +66,20 @@ public final class MainActivity extends Activity {
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private ThemeTokens t;
+    private ScrollView scroll;
+    private LinearLayout page;
     private LinearLayout listContainer;
-    private TextView subtitleBadge;
-    private TextView statusText;
-    private volatile boolean loading;
+    private LinearLayout appBar;
+    private TextView subtitle;
+    private Shapes.Loader loader;
+    private LinearLayout toolbar;
+    private boolean loading;
     private boolean rootGranted;
-    private Bitmap pendingCustomBitmap;
-    private ImageView pendingPreview;
+    private PinSheet pinSheet;
+    private SetupScreen setup;
+    private Runnable collapseCard;
+    private final List<Consumer<Map<String, ShortcutInfo>>> cardSyncs = new ArrayList<>();
+    private BottomSheet sheet;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -102,72 +88,90 @@ public final class MainActivity extends Activity {
 
         Window window = getWindow();
         window.setDecorFitsSystemWindows(false);
-        window.setStatusBarColor(android.graphics.Color.TRANSPARENT);
-        window.setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(Color.TRANSPARENT);
+        window.setNavigationBarContrastEnforced(false);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
+        FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(t.surface);
+
+        page = Ui.column(this);
+        page.addView(Ui.text(this, "KsuWebUIPin", 14, 700, t.primary));
+        page.addView(Ui.text(this, "Modules", 45, 800, t.onSurface));
+        subtitle = Ui.text(this, "Scanning…", 16, 400, t.onSurfaceVariant);
+        page.addView(subtitle);
+        listContainer = Ui.column(this);
+        page.addView(listContainer, Ui.fill(dp(24)));
+        scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
+        scroll.addView(page);
+        root.addView(scroll);
+
+        // Small app bar that fades in once the large title scrolls away.
+        appBar = Ui.row(this);
+        appBar.setBackgroundColor(t.surfaceContainer);
+        appBar.addView(Ui.text(this, "Modules", 22, 600, t.onSurface));
+        appBar.setAlpha(0f);
+        root.addView(appBar, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+        Spring barFade = Spring.effects(0f, appBar::setAlpha);
+        boolean[] barShown = {false};
+        scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> {
+            boolean show = y > dp(72);
+            if (show != barShown[0]) {
+                barShown[0] = show;
+                barFade.to(show ? 1f : 0f);
+            }
+        });
+
+        loader = new Shapes.Loader(this, t);
+        loader.setVisibility(View.GONE);
+        root.addView(loader, new FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER));
+
+        // Floating toolbar holding the page actions.
+        toolbar = Ui.row(this);
+        toolbar.setPadding(dp(8), dp(8), dp(8), dp(8));
+        toolbar.setBackground(Ui.rounded(t.surfaceContainerHighest, dp(32)));
+        toolbar.setElevation(dp(3));
+        TextView refresh = Ui.button(this, t, "Refresh", R.drawable.ic_refresh,
+                t.primary, t.onPrimary, 48);
+        refresh.setOnClickListener(v -> loadModules());
+        toolbar.addView(refresh);
+        ImageView about = Ui.iconButton(this, t, R.drawable.ic_info,
+                t.secondaryContainer, t.onSecondaryContainer, "About");
+        about.setOnClickListener(v -> show(InfoSheets.about(
+                this, t, appVersion(), rootGranted, () -> checkForUpdates(true))));
+        LinearLayout.LayoutParams aboutLp = new LinearLayout.LayoutParams(dp(48), dp(48));
+        aboutLp.leftMargin = dp(8);
+        toolbar.addView(about, aboutLp);
+        FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        root.addView(toolbar, barLp);
+
+        SharedPreferences prefs = getSharedPreferences("setup", MODE_PRIVATE);
+        if (!prefs.getBoolean("done", false)) {
+            setup = new SetupScreen(this, t, executor, () -> finishSetup(prefs));
+            // Above the floating toolbar, which is elevated.
+            setup.setElevation(dp(8));
+            root.addView(setup);
+            scroll.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            toolbar.setImportantForAccessibility(
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        }
+
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             var sys = insets.getInsets(
                     WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            v.setPadding(sys.left, sys.top, sys.right, sys.bottom);
+            v.setPadding(sys.left, 0, sys.right, 0);
+            page.setPadding(dp(16), sys.top + dp(24), dp(16), sys.bottom + dp(104));
+            if (setup != null) setup.applyInsets(sys.top, sys.bottom);
+            appBar.setPadding(dp(24), sys.top + dp(16), dp(24), dp(16));
+            barLp.bottomMargin = sys.bottom + dp(16);
+            toolbar.setLayoutParams(barLp);
             return WindowInsets.CONSUMED;
         });
-
-        // Expressive M3 Header
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(24), dp(22), dp(20), dp(16));
-
-        LinearLayout titleCol = new LinearLayout(this);
-        titleCol.setOrientation(LinearLayout.VERTICAL);
-
-        TextView title = new TextView(this);
-        title.setText("KsuWebUIPin");
-        title.setTextColor(t.onSurface);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        title.setLetterSpacing(-0.02f);
-        titleCol.addView(title);
-
-        subtitleBadge = new TextView(this);
-        subtitleBadge.setText("Scanning modules…");
-        subtitleBadge.setTextColor(t.onSurfaceVariant);
-        subtitleBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        subtitleBadge.setPadding(0, dp(2), 0, 0);
-        titleCol.addView(subtitleBadge);
-
-        header.addView(titleCol, new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView aboutBtn = pillButton("Info", t.surfaceContainerHigh, t.onSurface);
-        aboutBtn.setOnClickListener(v -> showAboutDialog());
-        LinearLayout.LayoutParams aboutLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        aboutLp.rightMargin = dp(8);
-        header.addView(aboutBtn, aboutLp);
-
-        TextView refreshBtn = pillButton("Refresh", t.primaryContainer, t.onPrimaryContainer);
-        refreshBtn.setOnClickListener(v -> loadModules());
-        header.addView(refreshBtn);
-        root.addView(header);
-
-        statusText = new TextView(this);
-        statusText.setTextColor(t.onSurfaceVariant);
-        statusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        statusText.setPadding(dp(22), dp(8), dp(22), dp(8));
-        root.addView(statusText);
-
-        ScrollView scroll = new ScrollView(this);
-        scroll.setOverScrollMode(View.OVER_SCROLL_ALWAYS);
-        listContainer = new LinearLayout(this);
-        listContainer.setOrientation(LinearLayout.VERTICAL);
-        listContainer.setPadding(dp(16), dp(4), dp(16), dp(24));
-        scroll.addView(listContainer);
-        root.addView(scroll, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         setContentView(root);
         WindowInsetsController ctrl = window.getInsetsController();
@@ -176,327 +180,356 @@ public final class MainActivity extends Activity {
                     | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
             ctrl.setSystemBarsAppearance(t.isDark ? 0 : lightFlags, lightFlags);
         }
-        root.requestApplyInsets();
+        // The first scan waits for setup, so root is not requested before it is explained.
+        if (setup == null) loadModules();
+        if (savedInstanceState == null) checkForUpdates(false);
+    }
+
+    private void finishSetup(SharedPreferences prefs) {
+        prefs.edit().putBoolean("done", true).apply();
+        scroll.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        toolbar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        SetupScreen leaving = setup;
+        setup = null;
+        leaving.animate()
+                .alpha(0f)
+                .translationY(-dp(48))
+                .setDuration(250)
+                .withEndAction(() -> ((FrameLayout) leaving.getParent()).removeView(leaving))
+                .start();
         loadModules();
-        checkForUpdates(false);
     }
 
     @Override
     protected void onDestroy() {
         executor.shutdownNow();
+        if (sheet != null) sheet.dismiss();
         super.onDestroy();
+    }
+
+    private void show(BottomSheet next) {
+        if (isFinishing() || isDestroyed()) return;
+        if (sheet != null) sheet.dismiss();
+        sheet = next;
+        sheet.show();
     }
 
     private void loadModules() {
         if (loading) return;
         loading = true;
-        statusText.setVisibility(View.VISIBLE);
-        statusText.setText("Loading modules…");
-        subtitleBadge.setText("Scanning…");
-        listContainer.removeAllViews();
+        subtitle.setText("Scanning…");
+        loader.setVisibility(View.VISIBLE);
+        // Existing cards stay in place and dim, so the layout does not jump.
+        listContainer.animate().alpha(0.4f).setDuration(150).start();
 
         executor.execute(() -> {
             SuShell.Result res = SuShell.run(MODULES_SCAN_CMD);
-            List<ModuleItem> items = new ArrayList<>();
+            List<Module> items = new ArrayList<>();
             if (res.exitCode == 0) {
                 for (String line : res.stdoutText().split("\n")) {
-                    if (line.trim().isEmpty()) continue;
                     String[] parts = line.split("\t", -1);
-                    if (parts.length >= 2) {
-                        String id = parts[0];
-                        String name = parts[1].isEmpty() ? id : parts[1];
-                        String ver = parts.length > 2 ? parts[2] : "";
-                        String desc = parts.length > 3 ? parts[3] : "";
-                        String icon = parts.length > 4 ? parts[4] : "";
-                        Bitmap bmp = loadModuleBitmap(id, icon);
-                        items.add(new ModuleItem(id, name, ver, desc, icon, bmp));
-                    }
+                    if (parts.length < 5) continue;
+                    String id = parts[0];
+                    items.add(new Module(id, parts[1].isEmpty() ? id : parts[1],
+                            parts[2], parts[3], loadModuleBitmap(id, parts[4])));
                 }
             }
             runOnUiThread(() -> {
                 loading = false;
-                if (!isFinishing() && !isDestroyed()) {
-                    renderModules(res.exitCode == 0, items);
+                if (!isFinishing() && !isDestroyed()) renderModules(res, items);
+            });
+        });
+    }
+
+    private void renderModules(SuShell.Result res, List<Module> items) {
+        loader.setVisibility(View.GONE);
+        listContainer.animate().cancel();
+        listContainer.setAlpha(1f);
+        listContainer.removeAllViews();
+        collapseCard = null;
+        cardSyncs.clear();
+        rootGranted = res.exitCode == 0;
+        if (!rootGranted) {
+            subtitle.setText("Root required");
+            String error = res.stderrText().trim();
+            showEmptyState(R.drawable.ic_lock, "Root access needed",
+                    "Grant root to app.pu94x.ksuwebuipin in your root manager, then tap Refresh."
+                            + (error.isEmpty() ? "" : "\n\n" + error));
+            return;
+        }
+        if (items.isEmpty()) {
+            subtitle.setText("0 modules");
+            showEmptyState(R.drawable.ic_apps, "Nothing here yet",
+                    "No enabled modules with a WebUI were found.");
+            return;
+        }
+        subtitle.setText(items.size() + (items.size() == 1 ? " WebUI ready" : " WebUIs ready"));
+        for (int i = 0; i < items.size(); i++) {
+            View card = buildModuleCard(items.get(i), i == 0, i == items.size() - 1);
+            listContainer.addView(card, Ui.fill(i == 0 ? 0 : dp(3)));
+            float offset = dp(32);
+            Spring enter = Spring.spatial(0f, p -> {
+                card.setAlpha(Math.max(0f, Math.min(1f, p)));
+                card.setTranslationY((1f - p) * offset);
+            });
+            card.setAlpha(0f);
+            card.postDelayed(() -> enter.to(1f), Math.min(i * 40L, 240L));
+        }
+        syncShortcuts();
+    }
+
+    private void showEmptyState(int iconRes, String title, String message) {
+        LinearLayout box = Ui.column(this);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        box.setPadding(dp(24), dp(48), dp(24), 0);
+        box.addView(new Shapes.Badge(this, 9, t.tertiaryContainer, t.onTertiaryContainer,
+                "", getDrawable(iconRes).mutate()), new LinearLayout.LayoutParams(dp(128), dp(128)));
+        TextView heading = Ui.text(this, title, 24, 700, t.onSurface);
+        heading.setGravity(Gravity.CENTER);
+        box.addView(heading, Ui.fill(dp(24)));
+        TextView body = Ui.text(this, message, 14, 400, t.onSurfaceVariant);
+        body.setGravity(Gravity.CENTER);
+        box.addView(body, Ui.fill(dp(8)));
+        listContainer.addView(box, Ui.fill(0));
+    }
+
+    /**
+     * One row of the grouped list. Tapping it expands the row to show labeled actions;
+     * only one row is open at a time.
+     */
+    private View buildModuleCard(Module m, boolean first, boolean last) {
+        LinearLayout card = Ui.column(this);
+        card.setPadding(dp(16), dp(16), dp(16), dp(16));
+        card.setClickable(true);
+        card.setFocusable(true);
+        float outer = dp(28);
+        float inner = dp(6);
+        Spring shape = Ui.morphOnPress(card, new Ui.Surface(t.surfaceContainerHigh, t.ripple),
+                first ? outer : inner, last ? outer : inner, outer, outer);
+        LinearLayout header = Ui.row(this);
+        card.addView(header, Ui.fill(0));
+        // The module's own icon always wins; a module without one shows its shortcut's icon.
+        FrameLayout iconSlot = new FrameLayout(this);
+
+        View icon;
+        if (m.icon != null) {
+            ImageView image = new ImageView(this);
+            image.setImageBitmap(m.icon);
+            Ui.clipRounded(image, dp(18));
+            icon = image;
+        } else {
+            int[][] tones = {
+                    {t.primaryContainer, t.onPrimaryContainer},
+                    {t.secondaryContainer, t.onSecondaryContainer},
+                    {t.tertiaryContainer, t.onTertiaryContainer}};
+            int[] tone = tones[Math.floorMod(m.id.hashCode(), tones.length)];
+            int lobes = 6 + Math.floorMod(m.id.hashCode() / 3, 5);
+            icon = new Shapes.Badge(this, lobes, tone[0], tone[1], IconArt.initials(m.name), null);
+        }
+        iconSlot.addView(icon);
+        ImageView shortcutIcon = new ImageView(this);
+        Ui.clipRounded(shortcutIcon, dp(18));
+        shortcutIcon.setVisibility(View.GONE);
+        iconSlot.addView(shortcutIcon);
+        header.addView(iconSlot, new LinearLayout.LayoutParams(dp(56), dp(56)));
+
+        LinearLayout texts = Ui.column(this);
+        TextView name = Ui.text(this, m.name, 16, 700, t.onSurface);
+        name.setMaxLines(2);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        texts.addView(name);
+        String detail = !m.description.isEmpty() ? m.description : m.id;
+        TextView description = Ui.text(this, detail, 13, 400, t.onSurfaceVariant);
+        description.setMaxLines(2);
+        description.setEllipsize(TextUtils.TruncateAt.END);
+        texts.addView(description, Ui.fill(dp(2)));
+        if (!m.version.isEmpty()) {
+            TextView chip = Ui.text(this, m.version, 11, 600, t.onSecondaryContainer);
+            chip.setSingleLine(true);
+            chip.setEllipsize(TextUtils.TruncateAt.END);
+            chip.setPadding(dp(8), dp(2), dp(8), dp(2));
+            chip.setBackground(Ui.rounded(t.secondaryContainer, dp(8)));
+            LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            chipLp.topMargin = dp(8);
+            texts.addView(chip, chipLp);
+        }
+        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        textLp.leftMargin = dp(16);
+        textLp.rightMargin = dp(8);
+        header.addView(texts, textLp);
+
+        ImageView chevron = new ImageView(this);
+        chevron.setImageResource(R.drawable.ic_expand);
+        chevron.setImageTintList(ColorStateList.valueOf(t.onSurfaceVariant));
+        header.addView(chevron, new LinearLayout.LayoutParams(dp(24), dp(24)));
+
+        LinearLayout actions = Ui.row(this);
+        actions.setPadding(0, dp(16), 0, 0);
+        TextView open = Ui.button(this, t, "Open", R.drawable.ic_open,
+                t.primary, t.onPrimary, 48);
+        open.setOnClickListener(v -> openWebUI(m));
+        TextView pin = Ui.button(this, t, "Add shortcut", R.drawable.ic_pin,
+                t.secondaryContainer, t.onSecondaryContainer, 48);
+        pin.setOnClickListener(v -> pinShortcut(m));
+        actions.addView(open, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        LinearLayout.LayoutParams pinLp = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        pinLp.leftMargin = dp(8);
+        actions.addView(pin, pinLp);
+        card.addView(actions, Ui.fill(0));
+
+        long[] shownIcon = {0L};
+        cardSyncs.add(pinned -> {
+            boolean added = pinned.containsKey(m.id);
+            if (added) Shortcuts.adoptModuleIcon(this, m.id, m.icon);
+            Ui.setLabel(pin, added ? "Added" : "Add shortcut",
+                    added ? R.drawable.ic_check : R.drawable.ic_pin);
+            pin.setContentDescription(added ? "Shortcut added. Edit" : "Add shortcut");
+            long stamp = added && m.icon == null
+                    ? Shortcuts.iconFile(this, m.id).lastModified() : 0L;
+            if (stamp == shownIcon[0]) return;
+            shownIcon[0] = stamp;
+            Bitmap saved = stamp != 0L ? Shortcuts.icon(this, m.id) : null;
+            // The other layer stays underneath until the fade is done, so nothing flashes.
+            if (saved != null) {
+                shortcutIcon.setImageBitmap(saved);
+                shortcutIcon.setAlpha(0f);
+                shortcutIcon.setVisibility(View.VISIBLE);
+                shortcutIcon.animate().alpha(1f).setDuration(200)
+                        .withEndAction(() -> icon.setVisibility(View.INVISIBLE)).start();
+            } else {
+                icon.setVisibility(View.VISIBLE);
+                shortcutIcon.animate().alpha(0f).setDuration(200)
+                        .withEndAction(() -> shortcutIcon.setVisibility(View.GONE)).start();
+            }
+        });
+
+        Spring reveal = Ui.reveal(actions, false);
+        Spring turn = Spring.fast(0f, p -> chevron.setRotation(180f * p));
+        card.setStateDescription("Collapsed");
+        boolean[] expanded = {false};
+        Runnable toggle = () -> {
+            expanded[0] = !expanded[0];
+            float target = expanded[0] ? 1f : 0f;
+            shape.to(target);
+            turn.to(target);
+            reveal.to(target, expanded[0] ? () -> keepAboveToolbar(card) : null);
+            card.setStateDescription(expanded[0] ? "Expanded" : "Collapsed");
+        };
+        card.setOnClickListener(v -> {
+            if (!expanded[0]) {
+                if (collapseCard != null) collapseCard.run();
+                collapseCard = toggle;
+            } else {
+                collapseCard = null;
+            }
+            toggle.run();
+        });
+        return card;
+    }
+
+    private void keepAboveToolbar(View card) {
+        int[] cardAt = new int[2];
+        int[] toolbarAt = new int[2];
+        card.getLocationInWindow(cardAt);
+        toolbar.getLocationInWindow(toolbarAt);
+        int hidden = cardAt[1] + card.getHeight() + dp(8) - toolbarAt[1];
+        if (hidden > 0) scroll.smoothScrollBy(0, hidden);
+    }
+
+    private void syncShortcuts() {
+        if (isFinishing() || isDestroyed()) return;
+        Map<String, ShortcutInfo> pinned = Shortcuts.pinned(this);
+        for (Consumer<Map<String, ShortcutInfo>> sync : cardSyncs) {
+            sync.accept(pinned);
+        }
+    }
+
+    /** Catches shortcuts confirmed or removed while the launcher had focus. */
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) return;
+        syncShortcuts();
+        if (setup != null) setup.onReturn();
+    }
+
+    /** Some launchers add shortcuts without ever taking focus, so check again shortly after. */
+    private void syncShortcutsSoon() {
+        syncShortcuts();
+        listContainer.postDelayed(this::syncShortcuts, 600);
+        listContainer.postDelayed(this::syncShortcuts, 2000);
+    }
+
+    private void openWebUI(Module m) {
+        if (isFinishing() || isDestroyed()) return;
+        startActivity(WebUIActivity.launchIntent(this, m.id, m.name));
+    }
+
+    private void pinShortcut(Module m) {
+        ShortcutManager sm = getSystemService(ShortcutManager.class);
+        if (sm == null || !sm.isRequestPinShortcutSupported()) {
+            Toast.makeText(this, "Launcher does not support pinned shortcuts", Toast.LENGTH_SHORT)
+                    .show();
+            return;
+        }
+        pinSheet = new PinSheet(this, t, sm, m, Shortcuts.pinned(this).get(m.id),
+                this::pickImage, this::syncShortcutsSoon);
+        show(pinSheet);
+    }
+
+    private void pickImage() {
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("image/*"), REQ_PICK_IMAGE);
+        } catch (Exception e) {
+            Toast.makeText(this, "No file picker found", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_PICK_IMAGE || resultCode != RESULT_OK || data == null) return;
+        Uri uri = data.getData();
+        PinSheet target = pinSheet;
+        if (uri == null || target == null) return;
+        executor.execute(() -> {
+            Bitmap decoded = IconArt.fromUri(getContentResolver(), uri);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (decoded != null) {
+                    target.setImage(decoded);
+                } else {
+                    Toast.makeText(this, "Failed to load image", Toast.LENGTH_SHORT).show();
                 }
             });
         });
     }
 
-    private void renderModules(boolean ok, List<ModuleItem> items) {
-        listContainer.removeAllViews();
-        rootGranted = ok;
-        if (!ok) {
-            subtitleBadge.setText("Root required");
-            statusText.setVisibility(View.VISIBLE);
-            statusText.setText("Grant root access to app.pu94x.ksuwebuipin in SukiSU, then tap Refresh.");
-            listContainer.addView(buildFooter());
-            return;
-        }
-        if (items.isEmpty()) {
-            subtitleBadge.setText("0 modules");
-            statusText.setVisibility(View.VISIBLE);
-            statusText.setText("No enabled modules with a WebUI found.");
-            listContainer.addView(buildFooter());
-            return;
-        }
-        subtitleBadge.setText(items.size() + (items.size() == 1 ? " WebUI ready" : " WebUIs ready"));
-        statusText.setVisibility(View.GONE);
-        for (int i = 0; i < items.size(); i++) {
-            View card = buildModuleCard(items.get(i));
-            card.setAlpha(0f);
-            card.setTranslationY(dp(12));
-            listContainer.addView(card);
-            card.animate()
-                    .alpha(1f)
-                    .translationY(0f)
-                    .setDuration(220)
-                    .setStartDelay(Math.min(i * 35L, 210L))
-                    .setInterpolator(new DecelerateInterpolator())
-                    .start();
-        }
-        listContainer.addView(buildFooter());
-    }
-
-    @SuppressLint("ClickableViewAccessibility")
-    private View buildModuleCard(ModuleItem m) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.HORIZONTAL);
-        card.setGravity(Gravity.CENTER_VERTICAL);
-        card.setPadding(dp(16), dp(16), dp(16), dp(16));
-        card.setElevation(0f);
-        card.setStateListAnimator(null);
-        card.setBackground(ThemeTokens.cardRipple(
-                t.surfaceContainer, 0, 0, t.ripple, dp(24)));
-
-        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        cardLp.bottomMargin = dp(10);
-        card.setLayoutParams(cardLp);
-
-        ImageView iconView = new ImageView(this);
-        Bitmap previewBmp = m.cachedBitmap != null
-                ? m.cachedBitmap
-                : renderMonogramIcon(defaultInitials(m.name), accentFor(m.id));
-        iconView.setImageBitmap(previewBmp);
-        iconView.setClipToOutline(true);
-        GradientDrawable iconClip = new GradientDrawable();
-        iconClip.setCornerRadius(dp(14));
-        iconView.setBackground(iconClip);
-        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(44), dp(44));
-        iconLp.rightMargin = dp(14);
-        card.addView(iconView, iconLp);
-
-        LinearLayout textCol = new LinearLayout(this);
-        textCol.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams colLp =
-                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        colLp.rightMargin = dp(12);
-
-        TextView title = new TextView(this);
-        title.setText(m.name);
-        title.setTextColor(t.onSurface);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        title.setMaxLines(2);
-        title.setLineSpacing(dp(1), 1.05f);
-        title.setEllipsize(TextUtils.TruncateAt.END);
-        textCol.addView(title);
-
-        String descText;
-        if (!m.version.isEmpty() && !m.description.isEmpty()) {
-            descText = m.version + " | " + m.description;
-        } else if (!m.version.isEmpty()) {
-            descText = m.version;
-        } else if (!m.description.isEmpty()) {
-            descText = m.description;
-        } else {
-            descText = m.id;
-        }
-        TextView sub = new TextView(this);
-        sub.setText(descText);
-        sub.setTextColor(t.onSurfaceVariant);
-        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        sub.setMaxLines(3);
-        sub.setEllipsize(TextUtils.TruncateAt.END);
-        sub.setLineSpacing(dp(2), 1.08f);
-        sub.setPadding(0, dp(4), 0, 0);
-        textCol.addView(sub);
-
-        card.addView(textCol, colLp);
-        card.setOnClickListener(v -> openWebUI(m));
-        card.setOnTouchListener((v, ev) -> {
-            if (ev.getAction() == MotionEvent.ACTION_DOWN) {
-                v.animate().scaleX(0.98f).scaleY(0.98f).setDuration(90).start();
-            } else if (ev.getAction() == MotionEvent.ACTION_UP
-                    || ev.getAction() == MotionEvent.ACTION_CANCEL) {
-                v.animate().scaleX(1f).scaleY(1f).setDuration(140).start();
+    private Bitmap loadModuleBitmap(String id, String iconPath) {
+        String modDir = "/data/adb/modules/" + id;
+        String[] candidates = new String[] {
+                iconPath.isEmpty() ? null : modDir + "/" + iconPath,
+                modDir + "/webroot/icon.png",
+                modDir + "/icon.png"
+        };
+        for (String path : candidates) {
+            if (path == null || path.contains("..")) continue;
+            String lower = path.toLowerCase();
+            if (!lower.endsWith(".png") && !lower.endsWith(".jpg") && !lower.endsWith(".jpeg")
+                    && !lower.endsWith(".webp")) {
+                continue;
             }
-            return false;
-        });
-
-        TextView pinBtn = pillButton("Pin", t.primaryContainer, t.onPrimaryContainer);
-        pinBtn.setOnClickListener(v -> pinShortcut(m));
-        card.addView(pinBtn);
-
-        return card;
-    }
-
-    private View buildFooter() {
-        LinearLayout footer = new LinearLayout(this);
-        footer.setOrientation(LinearLayout.VERTICAL);
-        footer.setGravity(Gravity.CENTER_HORIZONTAL);
-        footer.setPadding(dp(12), dp(14), dp(12), dp(8));
-
-        TextView info = new TextView(this);
-        info.setText("KsuWebUIPin v" + appVersion() + "  ·  a.devh.in");
-        info.setTextColor(t.onSurfaceVariant);
-        info.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        info.setGravity(Gravity.CENTER);
-        footer.addView(info);
-
-        TextView note = new TextView(this);
-        note.setText("Runs module WebUIs with root (su). Tap for info & disclaimer.");
-        note.setTextColor(t.onSurfaceVariant);
-        note.setAlpha(0.75f);
-        note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        note.setGravity(Gravity.CENTER);
-        note.setPadding(0, dp(2), 0, 0);
-        footer.addView(note);
-
-        footer.setOnClickListener(v -> showAboutDialog());
-        return footer;
-    }
-
-    private void showAboutDialog() {
-        if (isFinishing() || isDestroyed()) return;
-
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(22), dp(22), dp(22), dp(18));
-
-        // Hero header
-        LinearLayout hero = new LinearLayout(this);
-        hero.setOrientation(LinearLayout.HORIZONTAL);
-        hero.setGravity(Gravity.CENTER_VERTICAL);
-
-        ImageView appIcon = new ImageView(this);
-        appIcon.setImageResource(R.mipmap.ic_launcher);
-        appIcon.setClipToOutline(true);
-        GradientDrawable icClip = new GradientDrawable();
-        icClip.setCornerRadius(dp(14));
-        appIcon.setBackground(icClip);
-        LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(dp(46), dp(46));
-        icLp.rightMargin = dp(14);
-        hero.addView(appIcon, icLp);
-
-        LinearLayout heroText = new LinearLayout(this);
-        heroText.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout nameRow = new LinearLayout(this);
-        nameRow.setOrientation(LinearLayout.HORIZONTAL);
-        nameRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        TextView appTitle = new TextView(this);
-        appTitle.setText("KsuWebUIPin");
-        appTitle.setTextColor(t.onSurface);
-        appTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        appTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        nameRow.addView(appTitle);
-
-        TextView verChip = new TextView(this);
-        verChip.setText("v" + appVersion());
-        verChip.setTextColor(t.onPrimaryContainer);
-        verChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        verChip.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        verChip.setPadding(dp(8), dp(2), dp(8), dp(2));
-        GradientDrawable vcBg = new GradientDrawable();
-        vcBg.setColor(t.primaryContainer);
-        vcBg.setCornerRadius(dp(99));
-        verChip.setBackground(vcBg);
-        LinearLayout.LayoutParams vcLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        vcLp.leftMargin = dp(8);
-        nameRow.addView(verChip, vcLp);
-        heroText.addView(nameRow);
-
-        TextView pkgLine = new TextView(this);
-        pkgLine.setText(getPackageName());
-        pkgLine.setTextColor(t.onSurfaceVariant);
-        pkgLine.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        pkgLine.setPadding(0, dp(2), 0, 0);
-        heroText.addView(pkgLine);
-        hero.addView(heroText, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        box.addView(hero);
-
-        // Segmented info card
-        LinearLayout infoCard = new LinearLayout(this);
-        infoCard.setOrientation(LinearLayout.VERTICAL);
-        infoCard.setPadding(dp(16), dp(6), dp(16), dp(6));
-        GradientDrawable icBg = new GradientDrawable();
-        icBg.setColor(t.surface);
-        icBg.setCornerRadius(dp(20));
-        infoCard.setBackground(icBg);
-        LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        infoLp.topMargin = dp(16);
-
-        addInfoRow(infoCard, "Root", rootGranted ? "Granted (su active)" : "Not granted", true, null);
-        addInfoRow(infoCard, "JS Bridge", "exec · spawn · toast · fullScreen", true, null);
-        addInfoRow(infoCard, "Updates", "Check GitHub ›", true, () -> checkForUpdates(true));
-        addInfoRow(infoCard, "License", "MIT Open Source", false, null);
-        box.addView(infoCard, infoLp);
-
-        // Safety note
-        TextView warn = new TextView(this);
-        warn.setText("Runs module WebUIs with root (su). Use only trusted modules. "
-                + "Provided AS IS without warranty; author is not responsible for any damage.");
-        warn.setTextColor(t.onSurfaceVariant);
-        warn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        warn.setPadding(dp(14), dp(12), dp(14), dp(12));
-        GradientDrawable wBg = new GradientDrawable();
-        wBg.setColor(t.surface);
-        wBg.setCornerRadius(dp(16));
-        warn.setBackground(wBg);
-        LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        wLp.topMargin = dp(10);
-        box.addView(warn, wLp);
-
-        // Action pills
-        LinearLayout actions = new LinearLayout(this);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        actLp.topMargin = dp(16);
-
-        TextView siteBtn = pillButton("a.devh.in", t.secondaryContainer, t.onSecondaryContainer);
-        siteBtn.setOnClickListener(v -> openUrl(SITE_URL));
-        actions.addView(siteBtn);
-
-        TextView repoBtn = pillButton("GitHub", t.secondaryContainer, t.onSecondaryContainer);
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rlp.leftMargin = dp(8);
-        repoBtn.setOnClickListener(v -> openUrl(REPO_URL));
-        actions.addView(repoBtn, rlp);
-
-        View spacer = new View(this);
-        actions.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
-
-        int dlgTheme = t.isDark
-                ? android.R.style.Theme_DeviceDefault_Dialog_Alert
-                : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
-        AlertDialog dlg = new AlertDialog.Builder(this, dlgTheme)
-                .setView(box)
-                .create();
-
-        TextView closeBtn = pillButton("Done", t.primary, t.onPrimary);
-        closeBtn.setOnClickListener(v -> dlg.dismiss());
-        actions.addView(closeBtn);
-        box.addView(actions, actLp);
-
-        styleDialog(dlg);
-        dlg.show();
+            SuShell.Result res = SuShell.run("cat " + SuShell.quote(path));
+            if (res.exitCode == 0 && res.stdout.length > 0) {
+                Bitmap bmp = IconArt.fromBytes(res.stdout);
+                if (bmp != null) return bmp;
+            }
+        }
+        return null;
     }
 
     private void checkForUpdates(boolean manual) {
@@ -536,7 +569,7 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     if (!tag.isEmpty() && isNewerVersion(tag, appVersion())) {
-                        showUpdateDialog(tag, finalUrl, body);
+                        show(InfoSheets.update(this, t, appVersion(), tag, finalUrl, body));
                     } else if (manual) {
                         Toast.makeText(this, "You're on the latest version (v" + appVersion() + ")",
                                 Toast.LENGTH_SHORT).show();
@@ -561,186 +594,21 @@ public final class MainActivity extends Activity {
                 ? remoteTag.substring(1) : remoteTag;
         String l = localVer.startsWith("v") || localVer.startsWith("V")
                 ? localVer.substring(1) : localVer;
-        String[] rp = r.split("[^0-9]+");
-        String[] lp = l.split("[^0-9]+");
+        String[] rp = r.split("[-+ ]", 2)[0].split("[^0-9]+");
+        String[] lp = l.split("[-+ ]", 2)[0].split("[^0-9]+");
         int len = Math.max(rp.length, lp.length);
         for (int i = 0; i < len; i++) {
-            int rv = (i < rp.length && !rp[i].isEmpty()) ? Integer.parseInt(rp[i]) : 0;
-            int lv = (i < lp.length && !lp[i].isEmpty()) ? Integer.parseInt(lp[i]) : 0;
+            long rv = versionPart(rp, i);
+            long lv = versionPart(lp, i);
             if (rv != lv) return rv > lv;
         }
         return false;
     }
 
-    private void showUpdateDialog(String tag, String releaseUrl, String notes) {
-        if (isFinishing() || isDestroyed()) return;
-
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(22), dp(22), dp(22), dp(18));
-
-        TextView heading = new TextView(this);
-        heading.setText("Update Available");
-        heading.setTextColor(t.onSurface);
-        heading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        box.addView(heading);
-
-        TextView sub = new TextView(this);
-        sub.setText("v" + appVersion() + "  →  " + tag);
-        sub.setTextColor(t.onPrimaryContainer);
-        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        sub.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        sub.setPadding(dp(10), dp(4), dp(10), dp(4));
-        GradientDrawable subBg = new GradientDrawable();
-        subBg.setColor(t.primaryContainer);
-        subBg.setCornerRadius(dp(99));
-        sub.setBackground(subBg);
-        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        subLp.topMargin = dp(8);
-        subLp.bottomMargin = dp(12);
-        box.addView(sub, subLp);
-
-        if (!notes.isEmpty()) {
-            TextView bodyView = new TextView(this);
-            bodyView.setText(formatReleaseNotes(notes));
-            bodyView.setTextColor(t.onSurfaceVariant);
-            bodyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-            bodyView.setLineSpacing(dp(3), 1.15f);
-            bodyView.setMaxLines(14);
-            bodyView.setEllipsize(TextUtils.TruncateAt.END);
-            bodyView.setPadding(dp(14), dp(12), dp(14), dp(12));
-            GradientDrawable nBg = new GradientDrawable();
-            nBg.setColor(t.surface);
-            nBg.setCornerRadius(dp(16));
-            bodyView.setBackground(nBg);
-            box.addView(bodyView);
-        }
-
-        LinearLayout actions = new LinearLayout(this);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        actLp.topMargin = dp(16);
-
-        int dlgTheme = t.isDark
-                ? android.R.style.Theme_DeviceDefault_Dialog_Alert
-                : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
-        AlertDialog dlg = new AlertDialog.Builder(this, dlgTheme)
-                .setView(box)
-                .create();
-
-        TextView laterBtn = pillButton("Later", t.secondaryContainer, t.onSecondaryContainer);
-        laterBtn.setOnClickListener(v -> dlg.dismiss());
-        actions.addView(laterBtn);
-
-        TextView goBtn = pillButton("GitHub Releases", t.primary, t.onPrimary);
-        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        glp.leftMargin = dp(8);
-        goBtn.setOnClickListener(v -> {
-            dlg.dismiss();
-            openUrl(releaseUrl);
-        });
-        actions.addView(goBtn, glp);
-        box.addView(actions, actLp);
-
-        styleDialog(dlg);
-        dlg.show();
-    }
-
-    private CharSequence formatReleaseNotes(String md) {
-        SpannableStringBuilder out = new SpannableStringBuilder();
-        String[] lines = md.replace("\r\n", "\n").split("\n");
-        Pattern inline = Pattern.compile("(\\*\\*([^*]+)\\*\\*|`([^`]+)`|\\[([^\\]]+)]\\([^)]+\\))");
-        for (String raw : lines) {
-            String line = raw.trim();
-            if (line.isEmpty()) continue;
-            if (out.length() > 0) out.append('\n');
-
-            boolean isHeading = line.startsWith("#");
-            if (isHeading) {
-                line = line.replaceFirst("^#+\\s*", "");
-            } else if (line.startsWith("- ") || line.startsWith("* ")) {
-                line = "• " + line.substring(2).trim();
-            }
-
-            int lineStart = out.length();
-            Matcher m = inline.matcher(line);
-            int last = 0;
-            while (m.find()) {
-                if (m.start() > last) {
-                    out.append(line.substring(last, m.start()));
-                }
-                int spanStart = out.length();
-                if (m.group(2) != null) {
-                    out.append(m.group(2));
-                    out.setSpan(new StyleSpan(Typeface.BOLD), spanStart, out.length(),
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                    out.setSpan(new ForegroundColorSpan(t.onSurface), spanStart, out.length(),
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                } else if (m.group(3) != null) {
-                    out.append(m.group(3));
-                    out.setSpan(new TypefaceSpan("monospace"), spanStart, out.length(),
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                } else if (m.group(4) != null) {
-                    out.append(m.group(4));
-                }
-                last = m.end();
-            }
-            if (last < line.length()) {
-                out.append(line.substring(last));
-            }
-            if (isHeading) {
-                out.setSpan(new StyleSpan(Typeface.BOLD), lineStart, out.length(),
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                out.setSpan(new ForegroundColorSpan(t.onSurface), lineStart, out.length(),
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            }
-        }
-        return out;
-    }
-
-    private void addInfoRow(LinearLayout parent, String label, String value, boolean divider, Runnable onClick) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(10), 0, dp(10));
-
-        TextView k = new TextView(this);
-        k.setText(label);
-        k.setTextColor(t.onSurfaceVariant);
-        k.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        row.addView(k, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView v = new TextView(this);
-        v.setText(value);
-        v.setTextColor(onClick != null ? t.primary : t.onSurface);
-        v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        v.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        row.addView(v);
-        if (onClick != null) {
-            row.setOnClickListener(view -> onClick.run());
-        }
-        parent.addView(row);
-
-        if (divider) {
-            View line = new View(this);
-            line.setBackgroundColor(t.outlineVariant);
-            line.setAlpha(0.45f);
-            parent.addView(line, new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
-        }
-    }
-
-    private void openUrl(String url) {
-        try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
-        } catch (Exception e) {
-            Toast.makeText(this, "No browser found", Toast.LENGTH_SHORT).show();
-        }
+    private static long versionPart(String[] parts, int i) {
+        if (i >= parts.length || parts[i].isEmpty()) return 0;
+        // Cap the length so a malformed tag cannot overflow and crash the parse.
+        return Long.parseLong(parts[i].substring(0, Math.min(parts[i].length(), 18)));
     }
 
     private String appVersion() {
@@ -752,358 +620,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private TextView pillButton(String label, int bgColor, int fgColor) {
-        TextView btn = new TextView(this);
-        btn.setText(label);
-        btn.setTextColor(fgColor);
-        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        btn.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        btn.setPadding(dp(16), dp(9), dp(16), dp(9));
-        btn.setElevation(0f);
-        btn.setStateListAnimator(null);
-        btn.setBackground(ThemeTokens.pillRipple(bgColor, t.ripple, dp(99)));
-        return btn;
-    }
-
-    private void openWebUI(ModuleItem m) {
-        if (isFinishing() || isDestroyed()) return;
-        Intent i = new Intent(this, WebUIActivity.class);
-        i.putExtra(WebUIActivity.EXTRA_MODULE_ID, m.id);
-        i.putExtra(WebUIActivity.EXTRA_MODULE_NAME, m.name);
-        startActivity(i);
-    }
-
-    private void pinShortcut(ModuleItem m) {
-        if (isFinishing() || isDestroyed()) return;
-        ShortcutManager sm = getSystemService(ShortcutManager.class);
-        if (sm == null || !sm.isRequestPinShortcutSupported()) {
-            Toast.makeText(this, "Launcher does not support pinned shortcuts", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        showPinDialog(sm, m);
-    }
-
-    private void showPinDialog(ShortcutManager sm, ModuleItem m) {
-        if (isFinishing() || isDestroyed()) return;
-        pendingCustomBitmap = m.cachedBitmap;
-        final int[] selectedColor = {accentFor(m.id)};
-
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(22), dp(16), dp(22), dp(8));
-        box.setBackgroundColor(t.surfaceContainerHigh);
-
-        LinearLayout topRow = new LinearLayout(this);
-        topRow.setOrientation(LinearLayout.HORIZONTAL);
-        topRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        pendingPreview = new ImageView(this);
-        pendingPreview.setClipToOutline(true);
-        GradientDrawable prevClip = new GradientDrawable();
-        prevClip.setCornerRadius(dp(18));
-        pendingPreview.setBackground(prevClip);
-        LinearLayout.LayoutParams prevLp = new LinearLayout.LayoutParams(dp(64), dp(64));
-        prevLp.rightMargin = dp(14);
-        topRow.addView(pendingPreview, prevLp);
-
-        LinearLayout inputs = new LinearLayout(this);
-        inputs.setOrientation(LinearLayout.VERTICAL);
-
-        EditText labelInput = styledEditText("Shortcut label", m.name, 24);
-        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        textLp.topMargin = dp(8);
-        EditText textInput = styledEditText("Icon text (max 3)", defaultInitials(m.name), 3);
-
-        inputs.addView(labelInput);
-        inputs.addView(textInput, textLp);
-        topRow.addView(inputs, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        box.addView(topRow);
-
-        Runnable refreshPreview = () -> {
-            if (pendingPreview == null) return;
-            if (pendingCustomBitmap != null) {
-                pendingPreview.setImageBitmap(pendingCustomBitmap);
-            } else {
-                String txt = textInput.getText().toString().trim();
-                pendingPreview.setImageBitmap(
-                        renderMonogramIcon(txt.isEmpty() ? defaultInitials(m.name) : txt, selectedColor[0]));
-            }
-        };
-        refreshPreview.run();
-
-        textInput.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
-            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
-            @Override public void afterTextChanged(Editable s) {
-                pendingCustomBitmap = null;
-                refreshPreview.run();
-            }
-        });
-
-        LinearLayout colorsRow = new LinearLayout(this);
-        colorsRow.setOrientation(LinearLayout.HORIZONTAL);
-        colorsRow.setPadding(0, dp(16), 0, dp(12));
-        final List<View> dots = new ArrayList<>();
-        Runnable refreshDots = () -> {
-            for (int i = 0; i < PALETTE.length; i++) {
-                GradientDrawable gd = new GradientDrawable();
-                gd.setShape(GradientDrawable.OVAL);
-                gd.setColor(PALETTE[i]);
-                if (PALETTE[i] == selectedColor[0] && pendingCustomBitmap == null) {
-                    gd.setStroke(dp(3), t.onSurface);
-                }
-                dots.get(i).setBackground(gd);
-            }
-        };
-        for (int color : PALETTE) {
-            View dot = new View(this);
-            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(28), dp(28));
-            dlp.rightMargin = dp(8);
-            dot.setOnClickListener(v -> {
-                selectedColor[0] = color;
-                pendingCustomBitmap = null;
-                refreshPreview.run();
-                refreshDots.run();
-            });
-            dots.add(dot);
-            colorsRow.addView(dot, dlp);
-        }
-        refreshDots.run();
-        box.addView(colorsRow);
-
-        LinearLayout imgRow = new LinearLayout(this);
-        imgRow.setOrientation(LinearLayout.HORIZONTAL);
-        TextView pickBtn = pillButton("Pick Image", t.secondaryContainer, t.onSecondaryContainer);
-        pickBtn.setOnClickListener(v -> {
-            try {
-                Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
-                        .addCategory(Intent.CATEGORY_OPENABLE)
-                        .setType("image/*");
-                startActivityForResult(pick, REQ_PICK_IMAGE);
-            } catch (Exception e) {
-                Toast.makeText(this, "No file picker found", Toast.LENGTH_SHORT).show();
-            }
-        });
-        TextView resetBtn = pillButton("Use Text", t.surfaceContainer, t.onSurfaceVariant);
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rlp.leftMargin = dp(10);
-        resetBtn.setOnClickListener(v -> {
-            pendingCustomBitmap = null;
-            refreshPreview.run();
-            refreshDots.run();
-        });
-        imgRow.addView(pickBtn);
-        imgRow.addView(resetBtn, rlp);
-        box.addView(imgRow);
-
-        int dlgTheme = t.isDark
-                ? android.R.style.Theme_DeviceDefault_Dialog_Alert
-                : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
-        AlertDialog dlg = new AlertDialog.Builder(this, dlgTheme)
-                .setTitle("Pin " + m.name)
-                .setView(box)
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Pin", (d, w) -> {
-                    try {
-                        String label = labelInput.getText().toString().trim();
-                        if (label.isEmpty()) label = m.name;
-                        String txt = textInput.getText().toString().trim();
-                        Bitmap bmp = pendingCustomBitmap != null
-                                ? pendingCustomBitmap
-                                : renderMonogramIcon(
-                                        txt.isEmpty() ? defaultInitials(label) : txt, selectedColor[0]);
-                        Intent launch = new Intent(this, WebUIActivity.class)
-                                .setAction(Intent.ACTION_VIEW)
-                                .putExtra(WebUIActivity.EXTRA_MODULE_ID, m.id)
-                                .putExtra(WebUIActivity.EXTRA_MODULE_NAME, label);
-                        ShortcutInfo info = new ShortcutInfo.Builder(this, "webui_" + m.id)
-                                .setShortLabel(label)
-                                .setLongLabel(label + " WebUI")
-                                .setIcon(Icon.createWithAdaptiveBitmap(bmp))
-                                .setIntent(launch)
-                                .build();
-                        sm.requestPinShortcut(info, null);
-                    } catch (Exception e) {
-                        Toast.makeText(this, "Failed to pin shortcut", Toast.LENGTH_SHORT).show();
-                    }
-                })
-                .create();
-        styleDialog(dlg);
-        dlg.show();
-        Button pos = dlg.getButton(AlertDialog.BUTTON_POSITIVE);
-        if (pos != null) pos.setTextColor(t.primary);
-        Button neg = dlg.getButton(AlertDialog.BUTTON_NEGATIVE);
-        if (neg != null) neg.setTextColor(t.onSurfaceVariant);
-    }
-
-    private void styleDialog(AlertDialog dlg) {
-        if (dlg.getWindow() != null) {
-            GradientDrawable dlgBg = new GradientDrawable();
-            dlgBg.setColor(t.surfaceContainer);
-            dlgBg.setCornerRadius(dp(28));
-            dlg.getWindow().setBackgroundDrawable(dlgBg);
-        }
-    }
-
-    @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_PICK_IMAGE && resultCode == RESULT_OK && data != null) {
-            Uri uri = data.getData();
-            if (uri == null) return;
-            executor.execute(() -> {
-                Bitmap decoded = decodeDownsampled(uri, 192);
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    if (decoded != null) {
-                        pendingCustomBitmap = decoded;
-                        if (pendingPreview != null) {
-                            pendingPreview.setImageBitmap(pendingCustomBitmap);
-                        }
-                    } else {
-                        Toast.makeText(this, "Failed to load image", Toast.LENGTH_SHORT).show();
-                    }
-                });
-            });
-        }
-    }
-
-    private Bitmap decodeDownsampled(Uri uri, int targetSize) {
-        try {
-            BitmapFactory.Options bounds = new BitmapFactory.Options();
-            bounds.inJustDecodeBounds = true;
-            try (InputStream in = getContentResolver().openInputStream(uri)) {
-                if (in == null) return null;
-                BitmapFactory.decodeStream(in, null, bounds);
-            }
-            int sample = 1;
-            int minDim = Math.min(bounds.outWidth, bounds.outHeight);
-            while (minDim / (sample * 2) >= targetSize) {
-                sample *= 2;
-            }
-            BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inSampleSize = sample;
-            try (InputStream in = getContentResolver().openInputStream(uri)) {
-                if (in == null) return null;
-                Bitmap raw = BitmapFactory.decodeStream(in, null, opts);
-                if (raw == null) return null;
-                Bitmap scaled = centerCropScale(raw, targetSize);
-                if (scaled != raw) raw.recycle();
-                return scaled;
-            }
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    private EditText styledEditText(String hint, String initial, int maxLen) {
-        EditText et = new EditText(this);
-        et.setHint(hint);
-        et.setText(initial);
-        et.setSingleLine(true);
-        et.setTextColor(t.onSurface);
-        et.setHintTextColor(t.onSurfaceVariant);
-        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        et.setPadding(dp(12), dp(10), dp(12), dp(10));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(t.surfaceContainer);
-        bg.setCornerRadius(dp(14));
-        bg.setStroke(dp(1), t.outlineVariant);
-        et.setBackground(bg);
-        et.setFilters(new InputFilter[]{new InputFilter.LengthFilter(maxLen)});
-        return et;
-    }
-
-    private Bitmap loadModuleBitmap(String id, String iconPath) {
-        String modDir = "/data/adb/modules/" + id;
-        String[] candidates = new String[] {
-                iconPath.isEmpty() ? null : modDir + "/" + iconPath,
-                modDir + "/webroot/icon.png",
-                modDir + "/icon.png"
-        };
-        for (String path : candidates) {
-            if (path == null || path.contains("..")) continue;
-            String lower = path.toLowerCase();
-            if (!lower.endsWith(".png") && !lower.endsWith(".jpg") && !lower.endsWith(".jpeg")
-                    && !lower.endsWith(".webp")) {
-                continue;
-            }
-            SuShell.Result res = SuShell.run("cat " + SuShell.quote(path));
-            if (res.exitCode == 0 && res.stdout.length > 0) {
-                Bitmap raw = BitmapFactory.decodeByteArray(res.stdout, 0, res.stdout.length);
-                if (raw != null) {
-                    Bitmap scaled = centerCropScale(raw, 192);
-                    if (scaled != raw) raw.recycle();
-                    return scaled;
-                }
-            }
-        }
-        return null;
-    }
-
-    private static int accentFor(String id) {
-        return PALETTE[Math.abs(id.hashCode()) % PALETTE.length];
-    }
-
-    private static Bitmap centerCropScale(Bitmap src, int size) {
-        int w = src.getWidth();
-        int h = src.getHeight();
-        int side = Math.min(w, h);
-        Bitmap sq = Bitmap.createBitmap(src, (w - side) / 2, (h - side) / 2, side, side);
-        Bitmap out = Bitmap.createScaledBitmap(sq, size, size, true);
-        if (sq != src && sq != out) sq.recycle();
-        return out;
-    }
-
-    private static String defaultInitials(String name) {
-        StringBuilder letters = new StringBuilder();
-        for (int i = 0; i < name.length() && letters.length() < 2; i++) {
-            char ch = name.charAt(i);
-            if (Character.isLetterOrDigit(ch)) {
-                letters.append(Character.toUpperCase(ch));
-            }
-        }
-        return letters.length() > 0 ? letters.toString() : "WU";
-    }
-
-    private static Bitmap renderMonogramIcon(String label, int accent) {
-        Bitmap bmp = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888);
-        Canvas c = new Canvas(bmp);
-        c.drawColor(0xFF111917);
-
-        Paint txt = new Paint(Paint.ANTI_ALIAS_FLAG);
-        txt.setColor(accent);
-        txt.setTextSize(label.length() > 2 ? 42f : 56f);
-        txt.setTypeface(Typeface.DEFAULT_BOLD);
-        txt.setTextAlign(Paint.Align.CENTER);
-        Paint.FontMetrics fm = txt.getFontMetrics();
-        float y = 96f - (fm.ascent + fm.descent) / 2f;
-        c.drawText(label, 96f, y, txt);
-        return bmp;
-    }
-
     private int dp(int v) {
         return ThemeTokens.dp(this, v);
-    }
-
-    private static final class ModuleItem {
-        final String id;
-        final String name;
-        final String version;
-        final String description;
-        final String iconPath;
-        final Bitmap cachedBitmap;
-
-        ModuleItem(String id, String name, String version, String description,
-                String iconPath, Bitmap cachedBitmap) {
-            this.id = id;
-            this.name = name;
-            this.version = version;
-            this.description = description;
-            this.iconPath = iconPath;
-            this.cachedBitmap = cachedBitmap;
-        }
     }
 }

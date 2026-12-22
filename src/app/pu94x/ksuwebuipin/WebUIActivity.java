@@ -3,6 +3,7 @@ package app.pu94x.ksuwebuipin;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.content.Intent;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
@@ -24,6 +25,9 @@ import java.io.ByteArrayInputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONArray;
@@ -35,13 +39,15 @@ public final class WebUIActivity extends Activity {
     static final String EXTRA_MODULE_ID = "id";
     static final String EXTRA_MODULE_NAME = "name";
     private static final String ORIGIN_HOST = "mui.kernelsu.org";
+    private static final int MAX_STDERR_CHARS = 64 * 1024;
+    private static final int EXIT_DISABLED = 64;
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
+    private final Set<Process> processes = ConcurrentHashMap.newKeySet();
     private volatile WebView webView;
     private String moduleId;
     private String moduleDir;
     private String webRoot;
-    private String modulePath;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -49,7 +55,7 @@ public final class WebUIActivity extends Activity {
         super.onCreate(savedInstanceState);
 
         moduleId = getIntent().getStringExtra(EXTRA_MODULE_ID);
-        if (moduleId == null || moduleId.isEmpty() || moduleId.contains("/") || moduleId.contains("..")) {
+        if (moduleId == null || moduleId.isEmpty() || moduleId.contains("/") || moduleId.equals(".") || moduleId.contains("..")) {
             finish();
             return;
         }
@@ -61,7 +67,6 @@ public final class WebUIActivity extends Activity {
 
         moduleDir = "/data/adb/modules/" + moduleId;
         webRoot = moduleDir + "/webroot";
-        modulePath = moduleDir + "/bin:/data/adb/ksu/bin:/sbin:/system/bin:/vendor/bin";
 
         ThemeTokens t = ThemeTokens.of(this);
         Window window = getWindow();
@@ -92,8 +97,31 @@ public final class WebUIActivity extends Activity {
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
 
         webView.addJavascriptInterface(new KsuBridge(), "ksu");
+        Shapes.Loader loader = new Shapes.Loader(this, t);
+        root.addView(loader, new FrameLayout.LayoutParams(
+                ThemeTokens.dp(this, 64), ThemeTokens.dp(this, 64), android.view.Gravity.CENTER));
         webView.setWebChromeClient(new WebChromeClient());
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                Uri uri = request.getUrl();
+                if (!request.isForMainFrame()
+                        || ("https".equals(uri.getScheme()) && ORIGIN_HOST.equals(uri.getHost()))) {
+                    return false;
+                }
+                // Remote pages must never get the root bridge; hand tapped links to the browser.
+                if (request.hasGesture()) {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, uri)
+                                .addCategory(Intent.CATEGORY_BROWSABLE));
+                    } catch (Exception e) {
+                        Toast.makeText(WebUIActivity.this, "No app can open this link",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                }
+                return true;
+            }
+
             @Override
             public WebResourceResponse shouldInterceptRequest(
                     WebView view, WebResourceRequest request) {
@@ -107,6 +135,9 @@ public final class WebUIActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                loader.animate().alpha(0f).setDuration(200)
+                        .withEndAction(() -> loader.setVisibility(android.view.View.GONE))
+                        .start();
                 syncSystemBarsWithWebUI(root, view);
                 root.postDelayed(() -> syncSystemBarsWithWebUI(root, view), 200);
                 root.postDelayed(() -> syncSystemBarsWithWebUI(root, view), 700);
@@ -126,6 +157,26 @@ public final class WebUIActivity extends Activity {
         applySystemBarAppearance(t.isDark);
         root.requestApplyInsets();
         webView.loadUrl("https://" + ORIGIN_HOST + "/index.html");
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        // Shortcuts pinned by older versions share one task, so switch modules in place.
+        String id = intent.getStringExtra(EXTRA_MODULE_ID);
+        if (id != null && !id.equals(moduleId)) {
+            setIntent(intent);
+            recreate();
+        }
+    }
+
+    /** Launch intent with a per-module data URI, giving every module its own task. */
+    static Intent launchIntent(android.content.Context ctx, String id, String name) {
+        return new Intent(ctx, WebUIActivity.class)
+                .setAction(Intent.ACTION_VIEW)
+                .setData(Uri.fromParts("ksuwebui", id, null))
+                .putExtra(EXTRA_MODULE_ID, id)
+                .putExtra(EXTRA_MODULE_NAME, name);
     }
 
     private void syncSystemBarsWithWebUI(FrameLayout root, WebView view) {
@@ -197,6 +248,9 @@ public final class WebUIActivity extends Activity {
     @Override
     protected void onDestroy() {
         executor.shutdownNow();
+        for (Process p : processes) {
+            p.destroy();
+        }
         WebView wv = webView;
         webView = null;
         if (wv != null) {
@@ -207,30 +261,54 @@ public final class WebUIActivity extends Activity {
     }
 
     private WebResourceResponse serveWebrootFile(String rawPath) {
-        String rel = (rawPath == null || rawPath.isEmpty() || "/".equals(rawPath))
-                ? "/index.html"
-                : rawPath;
-        if (rel.contains("..")) {
-            return textResponse(403, "Forbidden");
+        String rel = rawPath == null || rawPath.isEmpty() ? "/" : rawPath;
+        if (!rel.startsWith("/")) rel = "/" + rel;
+        if (rel.endsWith("/")) rel += "index.html";
+        for (String segment : rel.split("/")) {
+            if ("..".equals(segment)) {
+                return textResponse(403, "Forbidden");
+            }
         }
-        String fullPath = webRoot + (rel.startsWith("/") ? rel : "/" + rel);
-        SuShell.Result res = SuShell.run("cat " + SuShell.quote(fullPath));
-        if (res.exitCode != 0 || res.stdout.length == 0) {
+        String command = "cat " + SuShell.quote(webRoot + rel);
+        if (rel.endsWith(".html")) {
+            // A shortcut can outlive the module's enabled state, so check before any page loads.
+            command = "if [ -f " + SuShell.quote(moduleDir + "/disable")
+                    + " ] || [ -f " + SuShell.quote(moduleDir + "/remove")
+                    + " ]; then exit " + EXIT_DISABLED + "; fi; " + command;
+        }
+        SuShell.Result res = SuShell.run(command);
+        if (res.exitCode == EXIT_DISABLED && rel.endsWith(".html")) {
+            return messagePage("Module disabled",
+                    "Enable this module in your root manager and reboot, then reopen.", "");
+        }
+        if (res.exitCode != 0) {
             if ("/index.html".equals(rel)) {
-                String msg = "<!doctype html><html><body style='background:#111413;color:#e6ece9;"
-                        + "font-family:sans-serif;padding:24px'><h3>WebUI unavailable</h3>"
-                        + "<p>Grant root access to <b>app.pu94x.ksuwebuipin</b> in SukiSU, "
-                        + "then reopen.</p><pre style='color:#a2aca8;white-space:pre-wrap'>"
-                        + escapeHtml(res.stderrText())
-                        + "</pre></body></html>";
-                return new WebResourceResponse(
-                        "text/html", "utf-8",
-                        new ByteArrayInputStream(msg.getBytes(StandardCharsets.UTF_8)));
+                return messagePage("WebUI unavailable",
+                        "Check that root access is granted to <b>app.pu94x.ksuwebuipin</b> "
+                                + "and the module is still installed, then reopen.",
+                        res.stderrText());
             }
             return textResponse(404, "Not found");
         }
-        return new WebResourceResponse(
-                mimeType(fullPath), "utf-8", new ByteArrayInputStream(res.stdout));
+        WebResourceResponse response = new WebResourceResponse(
+                mimeType(rel), "utf-8", new ByteArrayInputStream(res.stdout));
+        // Always re-read from disk so module updates show up immediately.
+        response.setResponseHeaders(Map.of("Cache-Control", "no-store"));
+        return response;
+    }
+
+    private WebResourceResponse messagePage(String title, String html, String detail) {
+        ThemeTokens t = ThemeTokens.of(this);
+        String page = "<!doctype html><html><head><meta name='viewport' "
+                + "content='width=device-width,initial-scale=1'></head><body style='margin:0;"
+                + "background:" + hex(t.surface) + ";color:" + hex(t.onSurface)
+                + ";font-family:sans-serif;padding:24px'><div style='background:"
+                + hex(t.surfaceContainerHigh) + ";border-radius:28px;padding:24px'>"
+                + "<h2 style='margin:0'>" + title + "</h2><p>" + html + "</p>"
+                + "<pre style='color:" + hex(t.onSurfaceVariant) + ";white-space:pre-wrap'>"
+                + escapeHtml(detail) + "</pre></div></body></html>";
+        return new WebResourceResponse("text/html", "utf-8",
+                new ByteArrayInputStream(page.getBytes(StandardCharsets.UTF_8)));
     }
 
     private static WebResourceResponse textResponse(int code, String message) {
@@ -239,7 +317,12 @@ public final class WebUIActivity extends Activity {
                 new ByteArrayInputStream(message.getBytes(StandardCharsets.UTF_8)));
     }
 
+    private static String hex(int color) {
+        return String.format("#%06x", color & 0xFFFFFF);
+    }
+
     private static String mimeType(String path) {
+        path = path.toLowerCase(java.util.Locale.ROOT);
         if (path.endsWith(".html")) return "text/html";
         if (path.endsWith(".js") || path.endsWith(".mjs")) return "application/javascript";
         if (path.endsWith(".css")) return "text/css";
@@ -247,7 +330,15 @@ public final class WebUIActivity extends Activity {
         if (path.endsWith(".svg")) return "image/svg+xml";
         if (path.endsWith(".png")) return "image/png";
         if (path.endsWith(".jpg") || path.endsWith(".jpeg")) return "image/jpeg";
+        if (path.endsWith(".webp")) return "image/webp";
+        if (path.endsWith(".gif")) return "image/gif";
+        if (path.endsWith(".ico")) return "image/x-icon";
         if (path.endsWith(".woff2")) return "font/woff2";
+        if (path.endsWith(".woff")) return "font/woff";
+        if (path.endsWith(".ttf")) return "font/ttf";
+        if (path.endsWith(".otf")) return "font/otf";
+        if (path.endsWith(".wasm")) return "application/wasm";
+        if (path.endsWith(".txt")) return "text/plain";
         return "application/octet-stream";
     }
 
@@ -257,7 +348,10 @@ public final class WebUIActivity extends Activity {
 
     private String buildCommand(String command, String optionsJson) {
         StringBuilder script = new StringBuilder();
-        script.append("export PATH=").append(SuShell.quote(modulePath)).append(';');
+        // Prepend to the root shell's own PATH rather than replacing it.
+        script.append("export PATH=")
+                .append(SuShell.quote(moduleDir + "/bin:/data/adb/ksu/bin:/data/adb/ap/bin"))
+                .append(":\"$PATH\";");
         if (optionsJson != null && !optionsJson.isEmpty()) {
             try {
                 JSONObject opts = new JSONObject(optionsJson);
@@ -299,7 +393,7 @@ public final class WebUIActivity extends Activity {
 
         @JavascriptInterface
         public String exec(String command) {
-            return SuShell.run(buildCommand(command, null)).stdoutText().trim();
+            return SuShell.run(buildCommand(command, null), 30L, processes).stdoutText().trim();
         }
 
         @JavascriptInterface
@@ -311,7 +405,8 @@ public final class WebUIActivity extends Activity {
         public void exec(String command, String optionsJson, String callback) {
             if (callback == null || callback.isEmpty()) return;
             executor.execute(() -> {
-                SuShell.Result res = SuShell.run(buildCommand(command, optionsJson), 30L);
+                // No timeout: module actions can be long, and onDestroy cleans up.
+                SuShell.Result res = SuShell.run(buildCommand(command, optionsJson), 0L, processes);
                 String js = "(function(){try{" + callback + "("
                         + res.exitCode + ","
                         + JSONObject.quote(res.stdoutText()) + ","
@@ -338,15 +433,18 @@ public final class WebUIActivity extends Activity {
                 String script = buildCommand(fullCmd.toString(), optionsJson);
                 Process proc = null;
                 try {
-                    proc = new ProcessBuilder("su", "-c", script).start();
+                    proc = SuShell.start(script);
+                    processes.add(proc);
                     final Process p = proc;
-                    StringBuilder errBuf = new StringBuilder();
+                    StringBuffer errBuf = new StringBuffer();
                     Thread errThread = new Thread(() -> {
                         try (BufferedReader r = new BufferedReader(
                                 new InputStreamReader(p.getErrorStream(), StandardCharsets.UTF_8))) {
                             String line;
                             while ((line = r.readLine()) != null) {
-                                errBuf.append(line).append('\n');
+                                if (errBuf.length() < MAX_STDERR_CHARS) {
+                                    errBuf.append(line).append('\n');
+                                }
                                 evalJs("(function(){try{" + callback + ".stderr.emit('data',"
                                         + JSONObject.quote(line) + ");}catch(e){}})();");
                             }
@@ -377,6 +475,7 @@ public final class WebUIActivity extends Activity {
                             + callback + ".emit('error',e);}catch(x){}})();");
                 } finally {
                     if (proc != null) {
+                        processes.remove(proc);
                         proc.destroy();
                     }
                 }
