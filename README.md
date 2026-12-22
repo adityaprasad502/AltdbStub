@@ -1,0 +1,48 @@
+# WebUI Launcher (`AltdbStub`)
+
+A lightweight (~29 KB), zero-dependency Android launcher for **KernelSU / SukiSU / APatch** module WebUIs with customizable home-screen shortcuts.
+
+> [!WARNING]
+> **Root Access & Security Notice**
+> - This app runs commands as **`root` (`su`)** on behalf of installed module WebUIs. Only open WebUIs from modules you trust.
+> - Banking, UPI, and Play Integrity apps may detect root-granted apps if they are visible in your package list—add `app.pu94x.altdb` to your app-hiding list (e.g., HMA-OSS) if needed.
+
+> [!CAUTION]
+> **Disclaimer (Use at Your Own Risk)**
+> This software is provided **"AS IS"**, without warranty of any kind. You are solely responsible for any changes made by module WebUIs, configuration edits, bootloops, data loss, or app detections resulting from using this app. The author is **not responsible** for any damage to your device or accounts.
+
+## Features
+
+- **Minimal footprint:** Pure Android SDK build (~29 KB APK, no AndroidX/Compose bloat).
+- **Automatic module discovery:** Scans `/data/adb/modules/*/webroot` for enabled modules and reads `module.prop`.
+- **Customizable home-screen shortcuts:** Pins adaptive shortcuts via `ShortcutManager.requestPinShortcut` with:
+  - Module's own raster icon (`webuiIcon` / `icon` / `webroot/icon.png`), or
+  - Custom shortcut label, 2–3 character monogram text, accent color, or gallery image.
+- **Standard KernelSU WebUI JS bridge:** Implements `window.ksu` (`exec`, `spawn`, `toast`, `fullScreen`, `moduleInfo`).
+- **Proper inset handling:** Wraps `WebView` in a `FrameLayout` so content never hides behind status or navigation bars.
+
+## Requirements
+
+- Android 11+ (API 30+)
+- Root access (`su` via KernelSU / SukiSU / Magisk / APatch)
+
+## Setup
+
+1. Download `altdbstub.apk` from [Releases](../../releases) and install it.
+2. Grant root access to **`WebUI` (`app.pu94x.altdb`)** in your root manager.
+3. *(Optional)* Add `app.pu94x.altdb` to your HMA-OSS blacklist template.
+4. Open **WebUI**, tap a module to launch it, or tap **Pin** to customize and add a home-screen shortcut.
+
+## Build from Source
+
+Requires Android SDK `build-tools/36.1.0`, `platforms/android-34`, and JDK 17+:
+
+```sh
+./build.sh
+```
+
+Outputs signed `altdbstub.apk` in the repo root.
+
+## License
+
+[MIT](LICENSE)
