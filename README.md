@@ -5,7 +5,7 @@ A lightweight (~29 KB), zero-dependency Android launcher for **KernelSU / SukiSU
 > [!WARNING]
 > **Root Access & Security Notice**
 > - This app runs commands as **`root` (`su`)** on behalf of installed module WebUIs. Only open WebUIs from modules you trust.
-> - Banking, UPI, and Play Integrity apps may detect root-granted apps if they are visible in your package list—add `app.pu94x.altdb` to your app-hiding list (e.g., HMA-OSS) if needed.
+> - Banking, UPI, and Play Integrity apps may detect root-granted apps if they are visible in your package list—add `app.pu94x.ksuwebuipin` to your app-hiding list (e.g., HMA-OSS) if needed.
 
 > [!CAUTION]
 > **Disclaimer (Use at Your Own Risk)**
@@ -29,8 +29,8 @@ A lightweight (~29 KB), zero-dependency Android launcher for **KernelSU / SukiSU
 ## Setup
 
 1. Download `ksuwebuipin.apk` from [Releases](../../releases) and install it.
-2. Grant root access to **`WebUI` (`app.pu94x.altdb`)** in your root manager.
-3. *(Optional)* Add `app.pu94x.altdb` to your HMA-OSS blacklist template.
+2. Grant root access to **`WebUI` (`app.pu94x.ksuwebuipin`)** in your root manager.
+3. *(Optional)* Add `app.pu94x.ksuwebuipin` to your HMA-OSS blacklist template.
 4. Open **WebUI**, tap a module to launch it, or tap **Pin** to customize and add a home-screen shortcut.
 
 ## Build from Source

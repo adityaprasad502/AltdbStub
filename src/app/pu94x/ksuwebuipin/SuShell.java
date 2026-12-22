@@ -1,12 +1,15 @@
-package app.pu94x.altdb;
+package app.pu94x.ksuwebuipin;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
 
 /** Shared root shell execution helpers. */
 final class SuShell {
+
+    private static final long DEFAULT_TIMEOUT_SEC = 15L;
 
     private SuShell() {}
 
@@ -31,10 +34,15 @@ final class SuShell {
     }
 
     static String quote(String s) {
+        if (s == null) return "''";
         return "'" + s.replace("'", "'\"'\"'") + "'";
     }
 
     static Result run(String command) {
+        return run(command, DEFAULT_TIMEOUT_SEC);
+    }
+
+    static Result run(String command, long timeoutSec) {
         Process proc = null;
         try {
             proc = new ProcessBuilder("su", "-c", command).start();
@@ -50,8 +58,13 @@ final class SuShell {
             });
             errReader.start();
             byte[] stdout = readAll(outStream);
-            errReader.join();
-            int code = proc.waitFor();
+            errReader.join(2000L);
+            boolean finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS);
+            if (!finished) {
+                proc.destroyForcibly();
+                return new Result(124, stdout, "Command timed out".getBytes(StandardCharsets.UTF_8));
+            }
+            int code = proc.exitValue();
             return new Result(code, stdout, errHolder[0] != null ? errHolder[0] : new byte[0]);
         } catch (Exception e) {
             String msg = e.getMessage() != null ? e.getMessage() : e.toString();

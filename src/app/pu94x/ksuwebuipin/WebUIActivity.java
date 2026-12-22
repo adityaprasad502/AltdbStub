@@ -1,4 +1,4 @@
-package app.pu94x.altdb;
+package app.pu94x.ksuwebuipin;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
@@ -10,6 +10,7 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -36,7 +37,7 @@ public final class WebUIActivity extends Activity {
     private static final String ORIGIN_HOST = "mui.kernelsu.org";
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
-    private WebView webView;
+    private volatile WebView webView;
     private String moduleId;
     private String moduleDir;
     private String webRoot;
@@ -62,13 +63,14 @@ public final class WebUIActivity extends Activity {
         webRoot = moduleDir + "/webroot";
         modulePath = moduleDir + "/bin:/data/adb/ksu/bin:/sbin:/system/bin:/vendor/bin";
 
+        ThemeTokens t = ThemeTokens.of(this);
         Window window = getWindow();
         window.setDecorFitsSystemWindows(false);
         window.setStatusBarColor(Color.TRANSPARENT);
         window.setNavigationBarColor(Color.TRANSPARENT);
 
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.parseColor("#0D1311"));
+        root.setBackgroundColor(t.surface);
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             var sys = insets.getInsets(
                     WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
@@ -77,7 +79,7 @@ public final class WebUIActivity extends Activity {
         });
 
         webView = new WebView(this);
-        webView.setBackgroundColor(Color.parseColor("#0D1311"));
+        webView.setBackgroundColor(t.surface);
         root.addView(webView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
@@ -101,17 +103,92 @@ public final class WebUIActivity extends Activity {
                 }
                 return serveWebrootFile(uri.getPath());
             }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                syncSystemBarsWithWebUI(root, view);
+                root.postDelayed(() -> syncSystemBarsWithWebUI(root, view), 200);
+                root.postDelayed(() -> syncSystemBarsWithWebUI(root, view), 700);
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                if (!isFinishing()) {
+                    Toast.makeText(WebUIActivity.this, "WebView renderer stopped", Toast.LENGTH_SHORT).show();
+                    finish();
+                }
+                return true;
+            }
         });
 
         setContentView(root);
+        applySystemBarAppearance(t.isDark);
         root.requestApplyInsets();
         webView.loadUrl("https://" + ORIGIN_HOST + "/index.html");
     }
 
+    private void syncSystemBarsWithWebUI(FrameLayout root, WebView view) {
+        if (isFinishing() || isDestroyed() || webView == null) {
+            return;
+        }
+        String js = "(function(){"
+                + "function parse(c){"
+                + "if(!c)return null;"
+                + "var m=c.match(/rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)(?:\\s*,\\s*([\\d.]+))?\\s*\\)/i);"
+                + "if(m){var a=m[4]!==undefined?parseFloat(m[4]):1;if(a<0.1)return null;return [parseInt(m[1]),parseInt(m[2]),parseInt(m[3])];}"
+                + "var h=c.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);"
+                + "if(h){var s=h[1];if(s.length===3)s=s[0]+s[0]+s[1]+s[1]+s[2]+s[2];"
+                + "return [parseInt(s.slice(0,2),16),parseInt(s.slice(2,4),16),parseInt(s.slice(4,6),16)];}"
+                + "return null;"
+                + "}"
+                + "var meta=document.querySelector('meta[name=\"theme-color\"]');"
+                + "var c=meta?parse(meta.getAttribute('content')):null;"
+                + "if(!c&&document.body)c=parse(getComputedStyle(document.body).backgroundColor);"
+                + "if(!c&&document.documentElement)c=parse(getComputedStyle(document.documentElement).backgroundColor);"
+                + "if(!c){var els=document.querySelectorAll('body > *');for(var i=0;i<els.length;i++){c=parse(getComputedStyle(els[i]).backgroundColor);if(c)break;}}"
+                + "return c?c.join(','):'';"
+                + "})();";
+        view.evaluateJavascript(js, value -> {
+            if (isFinishing() || isDestroyed() || value == null) {
+                return;
+            }
+            String clean = value.replace("\"", "").trim();
+            if (clean.isEmpty()) {
+                return;
+            }
+            String[] parts = clean.split(",");
+            if (parts.length != 3) {
+                return;
+            }
+            try {
+                int r = Integer.parseInt(parts[0]);
+                int g = Integer.parseInt(parts[1]);
+                int b = Integer.parseInt(parts[2]);
+                int bgColor = Color.rgb(r, g, b);
+                root.setBackgroundColor(bgColor);
+                view.setBackgroundColor(bgColor);
+                double lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+                applySystemBarAppearance(lum <= 0.5);
+            } catch (NumberFormatException ignored) {
+            }
+        });
+    }
+
+    private void applySystemBarAppearance(boolean darkBg) {
+        WindowInsetsController ctrl = getWindow().getInsetsController();
+        if (ctrl != null) {
+            int lightFlags = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            ctrl.setSystemBarsAppearance(darkBg ? 0 : lightFlags, lightFlags);
+        }
+    }
+
     @Override
     public void onBackPressed() {
-        if (webView != null && webView.canGoBack()) {
-            webView.goBack();
+        WebView wv = webView;
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack();
             return;
         }
         super.onBackPressed();
@@ -120,10 +197,11 @@ public final class WebUIActivity extends Activity {
     @Override
     protected void onDestroy() {
         executor.shutdownNow();
-        if (webView != null) {
-            webView.removeJavascriptInterface("ksu");
-            webView.destroy();
-            webView = null;
+        WebView wv = webView;
+        webView = null;
+        if (wv != null) {
+            wv.removeJavascriptInterface("ksu");
+            wv.destroy();
         }
         super.onDestroy();
     }
@@ -139,10 +217,10 @@ public final class WebUIActivity extends Activity {
         SuShell.Result res = SuShell.run("cat " + SuShell.quote(fullPath));
         if (res.exitCode != 0 || res.stdout.length == 0) {
             if ("/index.html".equals(rel)) {
-                String msg = "<!doctype html><html><body style='background:#0d1311;color:#e5e7eb;"
+                String msg = "<!doctype html><html><body style='background:#111413;color:#e6ece9;"
                         + "font-family:sans-serif;padding:24px'><h3>WebUI unavailable</h3>"
-                        + "<p>Grant root access to <b>app.pu94x.altdb</b> in SukiSU, "
-                        + "then reopen.</p><pre style='color:#9ca3af;white-space:pre-wrap'>"
+                        + "<p>Grant root access to <b>app.pu94x.ksuwebuipin</b> in SukiSU, "
+                        + "then reopen.</p><pre style='color:#a2aca8;white-space:pre-wrap'>"
                         + escapeHtml(res.stderrText())
                         + "</pre></body></html>";
                 return new WebResourceResponse(
@@ -207,8 +285,12 @@ public final class WebUIActivity extends Activity {
 
     private void evalJs(String js) {
         WebView wv = webView;
-        if (wv != null) {
-            wv.post(() -> wv.evaluateJavascript(js, null));
+        if (wv != null && !isFinishing() && !isDestroyed()) {
+            wv.post(() -> {
+                if (webView != null && !isFinishing() && !isDestroyed()) {
+                    wv.evaluateJavascript(js, null);
+                }
+            });
         }
     }
 
@@ -227,8 +309,9 @@ public final class WebUIActivity extends Activity {
 
         @JavascriptInterface
         public void exec(String command, String optionsJson, String callback) {
+            if (callback == null || callback.isEmpty()) return;
             executor.execute(() -> {
-                SuShell.Result res = SuShell.run(buildCommand(command, optionsJson));
+                SuShell.Result res = SuShell.run(buildCommand(command, optionsJson), 30L);
                 String js = "(function(){try{" + callback + "("
                         + res.exitCode + ","
                         + JSONObject.quote(res.stdoutText()) + ","
@@ -240,6 +323,7 @@ public final class WebUIActivity extends Activity {
 
         @JavascriptInterface
         public void spawn(String command, String argsJson, String optionsJson, String callback) {
+            if (callback == null || callback.isEmpty()) return;
             executor.execute(() -> {
                 StringBuilder fullCmd = new StringBuilder(command != null ? command : "");
                 if (argsJson != null && !argsJson.isEmpty()) {
@@ -278,7 +362,7 @@ public final class WebUIActivity extends Activity {
                                     + JSONObject.quote(line) + ");}catch(e){}})();");
                         }
                     }
-                    errThread.join();
+                    errThread.join(2000L);
                     int code = p.waitFor();
                     evalJs("(function(){try{" + callback + ".emit('exit'," + code + ");}catch(e){}})();");
                     if (code != 0) {
@@ -301,12 +385,17 @@ public final class WebUIActivity extends Activity {
 
         @JavascriptInterface
         public void toast(String msg) {
-            runOnUiThread(() -> Toast.makeText(WebUIActivity.this, msg, Toast.LENGTH_SHORT).show());
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    Toast.makeText(WebUIActivity.this, msg != null ? msg : "", Toast.LENGTH_SHORT).show();
+                }
+            });
         }
 
         @JavascriptInterface
         public void fullScreen(boolean enable) {
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 WindowInsetsController ctrl = getWindow().getInsetsController();
                 if (ctrl == null) return;
                 if (enable) {
